@@ -576,6 +576,60 @@ def test_dq_ramp_shares():
            f"с одной долей 10% — {sum('srm_day' in r['flags'] for r in bad_rep['days'])}")
 
 
+def test_mde_both_directions_unequal_split():
+    baseline, n_a, ratio = 0.035, 8000, 3
+    ok = True
+    for direction, sign in (("increase", 1), ("decrease", -1)):
+        mde = st.mde_two_props(baseline, n_a, ratio=ratio, direction=direction)
+        below = st.sample_size_two_props(baseline, baseline + sign * 0.999 * mde, ratio=ratio)
+        above = st.sample_size_two_props(baseline, baseline + sign * 1.001 * mde, ratio=ratio)
+        ok &= below > n_a >= above
+    report("MDE: прямой и обратный расчёт для неравного сплита", ok, str(n_a))
+
+
+def test_calendar_coverage_and_unknown_counts():
+    r = st.data_quality_report(["2026-01-02", "2026-01-04"], [40, 40], [40, np.nan],
+                               [4, 3], [4, np.nan], expected_start="2026-01-01",
+                               expected_end="2026-01-05")
+    ok = (r["missing_days"] == ["2026-01-01", "2026-01-03", "2026-01-05"]
+          and r["unknown_days"] == ["2026-01-04"] and r["overall_srm"]["srm"] is None
+          and r["coverage_status"] == "incomplete")
+    report("Аудит: пропуски на границах и неизвестный вариант", ok, str(r["missing_days"]))
+
+
+def test_binary_missing_outcome_bounds():
+    r = st.binary_missing_bounds(500, 30, 5, 500, 34, 12)
+    expected = (-0.002, 0.032)
+    report("Пропуски покупок: границы чувствительности", np.allclose(r["difference_bounds"], expected), str(r))
+
+
+def test_closed_day_maturity_boundaries():
+    r = st.mature_units(["2026-01-02", "2026-01-03"], "2026-01-05", 3, [0, 1])
+    ok = (r["mask"].tolist() == [True, False] and r["n_mature_a"] == 1 and r["n_mature_b"] == 0)
+    report("Созревание: закрытая дата и граница горизонта", ok, str(r))
+
+
+def test_documented_purchase_workflow_blocks_incomplete_sources():
+    import pandas as pd
+    path = Path(__file__).resolve().parents[1] / "skills/ab-test-marketing/references/pipeline.md"
+    code = path.read_text(encoding="utf-8").split('```python\n', 1)[1].split('\n```', 1)[0]
+    namespace = {}
+    exec(compile(code, str(path), "exec"), namespace)
+    review = namespace["purchase_review"]
+    daily = pd.DataFrame({"date": ["2026-01-02"], "n_a": [1], "n_b": [1]})
+    units = pd.DataFrame({"unit_id": ["a", "b"], "assign_date": ["2026-01-02"] * 2,
+                          "variant": [0, 1], "purchase": [1, np.nan]})
+    inputs = {"start": "2026-01-02", "end": "2026-01-02", "closed_through": "2026-01-06",
+              "window_days": 3, "share_b": 0.5}
+    complete = units.fillna({"purchase": 0})
+    statuses = [review(daily, units, **inputs)["status"],
+                review(daily, units.iloc[:1], **inputs)["status"],
+                review(daily, complete, **{**inputs, "end": "2026-01-03"})["status"],
+                review(daily, complete, **inputs)["status"]]
+    expected = ["missing_outcomes", "assignment_reconciliation_failed", "audit_blocked", "estimate_ready"]
+    report("Сквозной пример: четыре состояния полноты", statuses == expected, str(statuses))
+
+
 if __name__ == "__main__":
     fns = [v for k, v in list(globals().items()) if k.startswith("test_")]
     failed = 0
