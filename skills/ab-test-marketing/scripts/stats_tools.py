@@ -30,7 +30,7 @@ __all__ = [
     # непрерывные
     "welch_test", "bayes_means", "bootstrap_test",
     # метрики-отношения
-    "ratio_delta_test", "bootstrap_ratio_test", "cpa_test",
+    "ratio_delta_test", "bootstrap_ratio_test", "cpa_test", "post_click_cpa",
     # выборка и MDE
     "sample_size_two_props", "mde_two_props", "sample_size_means", "mde_means",
     "sample_size_ratio", "design_effect", "duration_weeks",
@@ -38,6 +38,8 @@ __all__ = [
     "break_even_lift",
     # проверки
     "srm_check", "cluster_level_test",
+    # качество данных
+    "data_quality_report", "mature_units", "balance_check", "winsorize",
     # уменьшение дисперсии
     "cuped", "cuped_test", "cupac_test", "lin_test", "post_stratification_test",
     "compare_adjustments",
@@ -54,6 +56,46 @@ def _z(conf: float) -> float:
 
 def _arr(x) -> np.ndarray:
     return np.asarray(x, dtype=float)
+
+
+def _values(x, name: str = "значения", min_n: int = 2) -> np.ndarray:
+    """Проверка числового ряда: без пропусков и бесконечностей, не короче min_n.
+
+    Пропуски не удаляются молча: пропуск выручки у пользователя без покупки — это 0,
+    а пропуск из-за сбоя трекинга — потерянное наблюдение. Решение за аналитиком.
+    """
+    v = np.asarray(x, dtype=float).ravel()
+    bad = ~np.isfinite(v)
+    if bad.any():
+        raise ValueError(
+            f"{name}: {int(bad.sum())} пропусков или бесконечных значений из {len(v)}. "
+            "Решите явно: 0 (не было покупки) или исключить (сбой трекинга, одинаково в обеих группах); "
+            "посмотрите data_quality_report.")
+    if len(v) < min_n:
+        raise ValueError(f"{name}: нужно хотя бы {min_n} наблюдения, сейчас {len(v)}.")
+    return v
+
+
+def _treat(treat, n: int) -> np.ndarray:
+    t = np.asarray(treat).ravel()
+    if len(t) != n:
+        raise ValueError(f"treat: длина {len(t)} не совпадает с метрикой ({n}).")
+    u = set(np.unique(t).tolist())
+    if not u <= {0, 1, True, False} or len(u) < 2:
+        raise ValueError("treat должен содержать 0 (контроль) и 1 (вариант), обе группы непустые.")
+    t = t.astype(bool)
+    if t.sum() < 2 or (~t).sum() < 2:
+        raise ValueError("В каждой группе нужно хотя бы 2 наблюдения.")
+    return t
+
+
+def _labels(x, n: int, name: str) -> np.ndarray:
+    """Категории (сегменты, страты): пропуски становятся отдельной категорией «(пусто)»."""
+    lab = np.array(["(пусто)" if (v is None or (isinstance(v, float) and math.isnan(v))) else str(v)
+                    for v in np.asarray(x, dtype=object).ravel()])
+    if len(lab) != n:
+        raise ValueError(f"{name}: длина {len(lab)} не совпадает с метрикой ({n}).")
+    return lab
 
 
 def _rel_ci(lr: float, se_log: float, z: float) -> tuple[float, float]:
@@ -141,29 +183,33 @@ def welch_test(a: Sequence[float], b: Sequence[float], conf: float = 0.95) -> di
     """t-тест Уэлча для средних: B против A. Одна строка = одна единица рандомизации.
 
     Относительный эффект mean_b/mean_a − 1 с интервалом по дельта-методу
-    (на логарифме отношения, поэтому интервал несимметричный).
+    (на логарифме отношения, поэтому интервал несимметричный; только для положительных средних).
+    Пропуски не допускаются (см. _values). Если обе группы без разброса, интервал не считается.
     """
-    a, b = _arr(a), _arr(b)
+    a, b = _values(a, "группа A"), _values(b, "группа B")
     na, nb = len(a), len(b)
     ma, mb = a.mean(), b.mean()
     va, vb = a.var(ddof=1) / na, b.var(ddof=1) / nb
     se = math.sqrt(va + vb)
-    df = (va + vb) ** 2 / (va**2 / (na - 1) + vb**2 / (nb - 1))
     diff = mb - ma
-    t = diff / se
-    p = 2 * stats.t.sf(abs(t), df)
-    tc = stats.t.ppf(1 - (1 - conf) / 2, df)
-    rel, rel_ci = float("nan"), (float("nan"), float("nan"))
+    nan = float("nan")
+    out = {"mean_a": float(ma), "mean_b": float(mb), "n_a": na, "n_b": nb,
+           "diff": float(diff), "ci": (nan, nan), "se": float(se), "df": nan, "t": nan,
+           "p_value": nan, "relative_lift": nan, "relative_ci": (nan, nan)}
     if ma > 0 and mb > 0:
-        rel = mb / ma - 1
+        out["relative_lift"] = mb / ma - 1
+    if se == 0:
+        out["note"] = "Нет разброса в обеих группах: интервал и p не определены."
+        return out
+    df = (va + vb) ** 2 / ((va**2 / (na - 1) if va else 0) + (vb**2 / (nb - 1) if vb else 0))
+    t = diff / se
+    tc = stats.t.ppf(1 - (1 - conf) / 2, df)
+    out.update({"ci": (float(diff - tc * se), float(diff + tc * se)), "df": float(df),
+                "t": float(t), "p_value": float(2 * stats.t.sf(abs(t), df))})
+    if ma > 0 and mb > 0:
         se_log = math.sqrt(va / ma**2 + vb / mb**2)
-        lr = math.log(mb / ma)
-        z = _z(conf)
-        rel_ci = _rel_ci(lr, se_log, z)
-    return {"mean_a": float(ma), "mean_b": float(mb), "n_a": na, "n_b": nb,
-            "diff": float(diff), "ci": (float(diff - tc * se), float(diff + tc * se)),
-            "se": float(se), "df": float(df), "t": float(t), "p_value": float(p),
-            "relative_lift": rel, "relative_ci": rel_ci}
+        out["relative_ci"] = _rel_ci(math.log(mb / ma), se_log, _z(conf))
+    return out
 
 
 def bayes_means(a: Sequence[float], b: Sequence[float], rope: float = 0.0,
@@ -180,6 +226,8 @@ def bayes_means(a: Sequence[float], b: Sequence[float], rope: float = 0.0,
 
 def _bayes_from_normal(diff: float, se: float, rope: float = 0.0,
                        draws: int = 200_000, seed: int = 0) -> dict:
+    if not (math.isfinite(se) and se > 0):
+        raise ValueError("Нужна положительная стандартная ошибка (в данных нет разброса или они пустые).")
     rng = np.random.default_rng(seed)
     d = rng.normal(diff, se, draws)
     return {"prob_b_better": float((d > 0).mean()),
@@ -197,7 +245,7 @@ def bootstrap_test(a: Sequence[float], b: Sequence[float],
     Ресемплинг по единицам рандомизации. p-value — по доле бутстреп-разниц по другую
     сторону от нуля (×2); это приближение, для решения ориентируйтесь на интервал.
     """
-    a, b = _arr(a), _arr(b)
+    a, b = _values(a, "группа A"), _values(b, "группа B")
     if stat == "mean":
         f = np.mean
     elif stat == "median":
@@ -216,8 +264,9 @@ def bootstrap_test(a: Sequence[float], b: Sequence[float],
         sb = np.array([f(b[i]) for i in ib])
     d = sb - sa
     lo, hi = np.quantile(d, [(1 - conf) / 2, 1 - (1 - conf) / 2])
-    p = min(1.0, 2 * min((d <= 0).mean(), (d >= 0).mean()))
     est = float(f(b) - f(a))
+    # p по сдвинутому к нулю распределению: доля реплик, отклонившихся от оценки не меньше, чем оценка от нуля
+    p = float((1 + (np.abs(d - est) >= abs(est)).sum()) / (n_boot + 1)) if np.ptp(d) > 0 else 1.0
     rel = sb / sa - 1 if np.all(sa > 0) else None
     out = {"diff": est, "ci": (float(lo), float(hi)), "p_value": float(p), "se": float(d.std(ddof=1))}
     if rel is not None:
@@ -358,6 +407,47 @@ def cpa_test(spend_a: float, conv_a: int, spend_b: float, conv_b: int,
             "note": "Условное пуассоновское приближение при фиксированных расходах и независимых счётчиках."}
 
 
+def post_click_cpa(spend_a: float, n_a: int, x_a: int, spend_b: float, n_b: int, x_b: int,
+                   cpc_tolerance: float = 0.03, conf: float = 0.95) -> dict:
+    """CPA при сплите платного трафика ПОСЛЕ клика (посадочная A или B).
+
+    Клик оплачен до назначения варианта, поэтому расход на назначенного пользователя (CPC)
+    в группах должен совпадать с точностью до шума. Тогда разница CPA целиком определяется
+    конверсией: CPA_b / CPA_a = CR_a / CR_b, и интервал CPA берётся из интервала конверсии.
+    CPA считается через общий CPC обеих групп — так шум и перекос расходов не попадают в эффект.
+
+    Если CPC групп различается больше cpc_tolerance, это сигнал: вариант назначался неслучайно
+    по кампаниям или ключам, либо расходы приписаны вариантам по атрибуции. Сначала разобраться.
+    """
+    for v in (spend_a, spend_b):
+        if not (math.isfinite(v) and v > 0):
+            raise ValueError("Расходы должны быть положительными.")
+    conv = two_prop_test(x_a, n_a, x_b, n_b, conf)
+    nan = float("nan")
+    cpc_a, cpc_b = spend_a / n_a, spend_b / n_b
+    cpc_pooled = (spend_a + spend_b) / (n_a + n_b)
+    gap = cpc_b / cpc_a - 1
+    out = {
+        "cpa_a_observed": spend_a / x_a if x_a else nan,
+        "cpa_b_observed": spend_b / x_b if x_b else nan,
+        "cpc_a": cpc_a, "cpc_b": cpc_b, "cpc_gap": gap,
+        "cpc_flag": abs(gap) > cpc_tolerance,
+        "cpa_a": cpc_pooled / conv["p_a"] if x_a else nan,
+        "cpa_b": cpc_pooled / conv["p_b"] if x_b else nan,
+        "cpa_relative_change": conv["p_a"] / conv["p_b"] - 1 if x_a and x_b else nan,
+        "cpa_relative_ci": (nan, nan),
+        "conversion": conv, "p_value": conv["p_value"],
+    }
+    lo, hi = conv["relative_ci"]
+    if math.isfinite(lo) and math.isfinite(hi) and lo > -1:
+        out["cpa_relative_ci"] = (1 / (1 + hi) - 1, 1 / (1 + lo) - 1)
+    if out["cpc_flag"]:
+        out["warning"] = (f"Расход на назначенного пользователя различается на {gap:+.1%}: при сплите после "
+                          "клика так быть не должно. Проверьте назначение по кампаниям и ключам и способ "
+                          "приписывания расходов, прежде чем сравнивать CPA.")
+    return out
+
+
 # ======================================================================
 # 4. Выборка, MDE, срок
 # ======================================================================
@@ -368,21 +458,30 @@ def _z_alpha(alpha: float, two_sided: bool) -> float:
 
 
 def sample_size_two_props(p_a: float, p_b: float, alpha: float = 0.05, power: float = 0.8,
-                          two_sided: bool = True) -> int:
-    """Размер выборки на группу (1:1), чтобы заметить переход p_a -> p_b."""
+                          two_sided: bool = True, ratio: float = 1.0) -> int:
+    """Размер контрольной группы A, чтобы заметить переход p_a -> p_b.
+
+    ratio = n_b / n_a. По умолчанию 1:1 (тогда это размер каждой группы). Для неравного сплита
+    (например, холдаут 10%: контроль 10%, вариант 90% → ratio = 9) группа B = ceil(ratio · n_a).
+    Неравный сплит всегда требует больше суммарной выборки, чем 1:1.
+    """
+    if not (0 < p_a < 1 and 0 < p_b < 1 and p_a != p_b and ratio > 0):
+        raise ValueError("Нужны доли в (0, 1), p_a ≠ p_b и ratio > 0.")
+    k = ratio
     z_a = _z_alpha(alpha, two_sided)
     z_b = stats.norm.ppf(power)
-    p_bar = (p_a + p_b) / 2
-    num = (z_a * math.sqrt(2 * p_bar * (1 - p_bar))
-           + z_b * math.sqrt(p_a * (1 - p_a) + p_b * (1 - p_b))) ** 2
+    p_bar = (p_a + k * p_b) / (1 + k)
+    num = (z_a * math.sqrt(p_bar * (1 - p_bar) * (1 + 1 / k))
+           + z_b * math.sqrt(p_a * (1 - p_a) + p_b * (1 - p_b) / k)) ** 2
     return math.ceil(num / (p_b - p_a) ** 2)
 
 
 def mde_two_props(p_a: float, n_per_group: int, alpha: float = 0.05, power: float = 0.8,
-                  two_sided: bool = True) -> float:
-    """Минимальный абсолютный рост доли, который тест заметит при данной выборке."""
+                  two_sided: bool = True, ratio: float = 1.0) -> float:
+    """Минимальный абсолютный рост доли, который тест заметит при данной выборке
+    (n_per_group — размер группы A; B = ratio · n_per_group)."""
     def gap(d: float) -> float:
-        return sample_size_two_props(p_a, p_a + d, alpha, power, two_sided) - n_per_group
+        return sample_size_two_props(p_a, p_a + d, alpha, power, two_sided, ratio) - n_per_group
     upper = 1 - p_a - 1e-9
     if gap(upper) > 0:
         return float("nan")
@@ -390,19 +489,25 @@ def mde_two_props(p_a: float, n_per_group: int, alpha: float = 0.05, power: floa
 
 
 def sample_size_means(sd: float, mde_abs: float, alpha: float = 0.05, power: float = 0.8,
-                      two_sided: bool = True, variance_reduction: float = 0.0) -> int:
+                      two_sided: bool = True, variance_reduction: float = 0.0,
+                      ratio: float = 1.0) -> int:
     """Выборка на группу для непрерывной метрики (нормальное приближение).
 
     sd — стандартное отклонение метрики на единицу (из истории); mde_abs — эффект в единицах.
     variance_reduction — ожидаемая доля снятой дисперсии (CUPED: ρ²), например 0.3.
     """
+    if not (sd > 0 and mde_abs != 0 and 0 <= variance_reduction < 1 and ratio > 0):
+        raise ValueError("Нужны sd > 0, ненулевой mde_abs, 0 ≤ variance_reduction < 1 и ratio > 0.")
     z = _z_alpha(alpha, two_sided) + stats.norm.ppf(power)
-    return math.ceil(2 * (z * sd) ** 2 * (1 - variance_reduction) / mde_abs**2)
+    # ratio = n_b / n_a; возвращается n_a, при 1:1 — размер каждой группы
+    return math.ceil((1 + 1 / ratio) * (z * sd) ** 2 * (1 - variance_reduction) / mde_abs**2)
 
 
 def mde_means(sd: float, n_per_group: int, alpha: float = 0.05, power: float = 0.8,
               two_sided: bool = True, variance_reduction: float = 0.0) -> float:
     """MDE в единицах метрики для непрерывной метрики."""
+    if not (sd > 0 and n_per_group >= 2 and 0 <= variance_reduction < 1):
+        raise ValueError("Нужны sd > 0, n_per_group ≥ 2 и 0 ≤ variance_reduction < 1.")
     z = _z_alpha(alpha, two_sided) + stats.norm.ppf(power)
     return z * sd * math.sqrt(2 * (1 - variance_reduction) / n_per_group)
 
@@ -416,6 +521,8 @@ def sample_size_ratio(num: Sequence[float], den: Sequence[float], mde_rel: float
     mde_rel — относительный эффект (0.05 = +5%).
     """
     num, den = _arr(num), _arr(den)
+    if not 0 <= variance_reduction < 1:
+        raise ValueError("0 ≤ variance_reduction < 1.")
     r, var_r = _ratio_var(num, den)
     unit_var = var_r * len(num)  # дисперсия «на одну единицу» после линеаризации
     z = _z_alpha(alpha, two_sided) + stats.norm.ppf(power)
@@ -430,9 +537,17 @@ def design_effect(cluster_size: float, icc: float) -> float:
     return 1 + (cluster_size - 1) * icc
 
 
-def duration_weeks(n_per_group: int, units_per_week: float, groups: int = 2) -> float:
-    """Сколько недель набирать выборку при данном потоке."""
-    return n_per_group * groups / units_per_week
+def duration_weeks(n_per_group: int, units_per_week: float, groups: int = 2,
+                   ratio: float = 1.0) -> float:
+    """Сколько недель набирать выборку при данном потоке (units_per_week — весь поток в тест).
+
+    При неравном сплите двух групп передайте ratio = n_b / n_a и n_per_group = n_a.
+    Округляйте вверх до целых недель: недельные циклы сильные, особенно в B2B.
+    """
+    if units_per_week <= 0:
+        raise ValueError("units_per_week > 0")
+    total = n_per_group * (1 + ratio) if ratio != 1.0 else n_per_group * groups
+    return total / units_per_week
 
 
 # ======================================================================
@@ -461,8 +576,12 @@ def break_even_lift(p_control: float, cost_per_reward: float, value_per_success:
 
 def srm_check(observed: Sequence[int], expected_share: Sequence[float] | None = None) -> dict:
     """Sample ratio mismatch: хи-квадрат против плановых долей групп. Стоп при p < 0.001."""
-    obs = _arr(observed)
+    obs = _values(observed, "observed", min_n=2)
+    if (obs < 0).any() or obs.sum() <= 0:
+        raise ValueError("observed: нужны неотрицательные размеры групп с положительной суммой.")
     share = np.full(len(obs), 1 / len(obs)) if expected_share is None else _arr(expected_share)
+    if len(share) != len(obs) or (share <= 0).any():
+        raise ValueError("expected_share: по одной положительной доле на группу.")
     exp = share / share.sum() * obs.sum()
     chi2, p = stats.chisquare(obs, exp)
     return {"chi2": float(chi2), "p_value": float(p), "srm": bool(p < 0.001)}
@@ -473,8 +592,168 @@ def cluster_level_test(cluster_values_a: Sequence[float], cluster_values_b: Sequ
 
     Если кластеры сильно разного размера — лучше ratio_delta_test(сумма метрики, размер кластера).
     """
-    r = welch_test(cluster_values_a, cluster_values_b)
-    return {"diff": r["diff"], "ci": r["ci"], "t": r["t"], "p_value": r["p_value"]}
+    a, b = _values(cluster_values_a, "кластеры A"), _values(cluster_values_b, "кластеры B")
+    r = welch_test(a, b)
+    out = {"diff": r["diff"], "ci": r["ci"], "t": r["t"], "p_value": r["p_value"]}
+    if min(len(a), len(b)) < 10:
+        out["warning"] = (f"Кластеров мало ({len(a)} и {len(b)}): t-интервал приблизителен, "
+                          "проверьте перестановочным тестом.")
+    return out
+
+
+# ======================================================================
+# 6a. Качество данных: провалы по дням, созревание, баланс, выбросы
+# ======================================================================
+
+def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[float],
+                        events_a: Sequence[float] | None = None,
+                        events_b: Sequence[float] | None = None,
+                        expected_share_b: float = 0.5, low_volume: float = 0.3,
+                        alpha_day: float = 0.001) -> dict:
+    """Дневная проверка данных теста: пропавшие дни, провалы объёма, SRM по дням и
+    несимметричные провалы событий (сбой трекинга в одной группе).
+
+    Вход — дневные агрегаты: дата, назначено в A и B, (необязательно) события в A и B
+    (заявки, покупки) по дате события или назначения — одинаково для обеих групп.
+
+    Флаги дня:
+    - missing_day — даты нет в данных (между первой и последней);
+    - low_volume — объём меньше low_volume × медианы (праздник, остановка кампаний, сбой);
+    - srm_day — доля B в этот день отличается от плановой (p < alpha_day);
+    - event_asymmetry — доля событий группы B в этот день не совпадает с общей по тесту
+      (p < alpha_day). Постоянный эффект варианта не флагуется: сравнение идёт с общим
+      соотношением, а не с равенством. Типичная причина — сломанный тег в одном варианте.
+    """
+    d = np.asarray(dates, dtype="datetime64[D]").ravel()
+    na_, nb_ = _values(n_a, "n_a", 1), _values(n_b, "n_b", 1)
+    if not (len(d) == len(na_) == len(nb_)):
+        raise ValueError("dates, n_a, n_b должны быть одной длины.")
+    if len(np.unique(d)) != len(d):
+        raise ValueError("Даты повторяются: агрегируйте до одной строки на день.")
+    order = np.argsort(d)
+    d, na_, nb_ = d[order], na_[order], nb_[order]
+    has_events = events_a is not None and events_b is not None
+    if has_events:
+        ea = _values(events_a, "events_a", 1)[order]
+        eb = _values(events_b, "events_b", 1)[order]
+    full = np.arange(d[0], d[-1] + np.timedelta64(1, "D"), dtype="datetime64[D]")
+    missing = sorted(set(full.tolist()) - set(d.tolist()))
+    tot = na_ + nb_
+    med = float(np.median(tot))
+    overall_srm = srm_check([na_.sum(), nb_.sum()], [1 - expected_share_b, expected_share_b])
+    if has_events and ea.sum() > 0 and eb.sum() > 0:
+        rate_ratio = (eb.sum() / nb_.sum()) / (ea.sum() / na_.sum())
+    else:
+        rate_ratio = None
+    rows = []
+    for i in range(len(d)):
+        flags = []
+        if tot[i] < low_volume * med:
+            flags.append("low_volume")
+        p_srm = float("nan")
+        if tot[i] > 0:
+            p_srm = float(stats.binomtest(int(round(nb_[i])), int(round(tot[i])), expected_share_b).pvalue)
+            if p_srm < alpha_day:
+                flags.append("srm_day")
+        row = {"date": str(d[i]), "n_a": float(na_[i]), "n_b": float(nb_[i]), "p_srm": p_srm}
+        if has_events:
+            row.update({"events_a": float(ea[i]), "events_b": float(eb[i])})
+            e = ea[i] + eb[i]
+            if rate_ratio is not None and e > 0 and na_[i] > 0 and nb_[i] > 0:
+                pi = rate_ratio * nb_[i] / (rate_ratio * nb_[i] + na_[i])
+                p_ev = float(stats.binomtest(int(round(eb[i])), int(round(e)), pi).pvalue)
+                row["p_event_asymmetry"] = p_ev
+                if p_ev < alpha_day:
+                    flags.append("event_asymmetry")
+            elif e == 0 and tot[i] >= low_volume * med:
+                flags.append("no_events")
+        row["flags"] = flags
+        rows.append(row)
+    flagged = [r for r in rows if r["flags"]]
+    asym = [r["date"] for r in rows if {"srm_day", "event_asymmetry"} & set(r["flags"])]
+    advice = []
+    if overall_srm["srm"]:
+        advice.append("SRM по всему тесту: результатам не верим, ищем причину.")
+    if asym:
+        advice.append(f"Несимметричные дни ({', '.join(asym)}): вероятен сбой назначения или трекинга в одной "
+                      "группе. Исключите эти дни в ОБЕИХ группах по дате назначения и покажите расчёт с ними и без; "
+                      "если таких дней много — тест под вопросом.")
+    if missing:
+        advice.append(f"Нет данных за {len(missing)} дн.: уточните, сбой выгрузки это или реально не было трафика. "
+                      "Не заполняйте нулями.")
+    low = [r["date"] for r in rows if "low_volume" in r["flags"]]
+    if low:
+        advice.append("Дни с провалом объёма в обеих группах сравнение не ломают, но меняют смесь трафика: "
+                      "отметьте их в отчёте (праздники, остановка кампаний).")
+    if not advice:
+        advice.append("Дневных аномалий не найдено.")
+    return {"days": rows, "flagged_days": flagged, "missing_days": [str(x) for x in missing],
+            "overall_srm": overall_srm, "rate_ratio_b_to_a": rate_ratio, "advice": advice}
+
+
+def mature_units(assign_dates: Sequence, data_cutoff, window_days: int,
+                 treat: Sequence[int] | None = None) -> dict:
+    """Какие единицы «созрели»: окно наблюдения (например, 14 дней до MQL) закончилось
+    к дате выгрузки. Анализ результата с лагом — только по созревшим, одинаково в обеих группах.
+    """
+    a = np.asarray(assign_dates, dtype="datetime64[D]").ravel()
+    cutoff = np.datetime64(data_cutoff, "D")
+    mask = a + np.timedelta64(int(window_days), "D") <= cutoff
+    out = {"mask": mask, "share_mature": float(mask.mean()), "n_mature": int(mask.sum()),
+           "last_assignment_date_to_include": str(cutoff - np.timedelta64(int(window_days), "D"))}
+    if treat is not None:
+        t = np.asarray(treat).astype(bool).ravel()
+        out.update({"share_mature_a": float(mask[~t].mean()), "share_mature_b": float(mask[t].mean())})
+    return out
+
+
+def balance_check(covariates: Mapping[str, Sequence[float]], treat: Sequence[int],
+                  smd_threshold: float = 0.1) -> dict:
+    """Проверка баланса групп по признакам ДО назначения и по расходам на назначенную единицу.
+
+    Возвращает стандартизированную разницу средних (SMD) и p Уэлча. Флаг: |SMD| > порога
+    или p < 0.001. При честной рандомизации дисбаланс — случайность (1 из 20 признаков
+    будет с p < 0.05); сильный дисбаланс — повод искать баг назначения.
+    Расход на назначенного пользователя при сплите после клика должен совпадать: CPC
+    не зависит от того, какую страницу человек увидит потом.
+    """
+    rows = []
+    for name, v in covariates.items():
+        v = _values(v, name)
+        t = _treat(treat, len(v))
+        a, b = v[~t], v[t]
+        sd = math.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2)
+        smd = (b.mean() - a.mean()) / sd if sd > 0 else 0.0
+        p = welch_test(a, b)["p_value"] if sd > 0 else 1.0
+        rows.append({"covariate": name, "mean_a": float(a.mean()), "mean_b": float(b.mean()),
+                     "smd": float(smd), "p_value": float(p),
+                     "flag": bool(abs(smd) > smd_threshold or (p == p and p < 0.001))})
+    return {"rows": rows, "any_flag": any(r["flag"] for r in rows)}
+
+
+def winsorize(values: Sequence[float], upper_q: float = 0.99, lower_q: float | None = None,
+              reference: Sequence[float] | None = None) -> dict:
+    """Ограничение выбросов (крупные B2B-сделки, оптовые заказы, боты с сотней заявок).
+
+    Порог считается по reference (данные до теста) или по объединённым группам — никогда
+    отдельно по группам. Квантиль фиксируется в дизайне до результатов. Показывайте
+    результат и с ограничением, и без: если вывод держится на одном заказе — это вывод.
+    Для метрик с большой долей нулей (выручка на посетителя) считайте квантиль по ненулевым:
+    передайте reference=values[values > 0].
+    """
+    v = _values(values, "values", 1)
+    ref = v if reference is None else _values(reference, "reference", 1)
+    if len(ref) * (1 - upper_q) < 5:
+        raise ValueError(
+            f"Квантиль {upper_q} по {len(ref)} значениям опирается на < 5 наблюдений выше порога, "
+            "и сам выброс попадает в расчёт порога. Возьмите квантиль ниже "
+            f"(не выше {1 - 5 / len(ref):.3f}) или порог по данным до теста.")
+    hi = float(np.quantile(ref, upper_q))
+    lo = float(np.quantile(ref, lower_q)) if lower_q is not None else -math.inf
+    capped = np.clip(v, lo, hi)
+    return {"values": capped, "upper_cap": hi, "lower_cap": lo if lower_q is not None else None,
+            "n_capped": int((v > hi).sum() + (v < lo).sum()),
+            "share_of_total_removed": float((v.sum() - capped.sum()) / v.sum()) if v.sum() else 0.0}
 
 
 # ======================================================================
@@ -486,10 +765,16 @@ def cuped(y: Sequence[float], x: Sequence[float]) -> dict:
 
     Затем сравнивайте y_adj между группами (или сразу используйте cuped_test).
     """
-    y, x = _arr(y), _arr(x)
-    theta = np.cov(x, y, ddof=1)[0, 1] / np.var(x, ddof=1)
+    y, x = _values(y, "y"), _values(x, "x (до теста)")
+    if len(x) != len(y):
+        raise ValueError("y и x должны быть одной длины (одна строка = одна единица).")
+    vx = np.var(x, ddof=1)
+    if vx == 0:
+        return {"y_adj": y.copy(), "theta": 0.0, "variance_reduction": 0.0,
+                "note": "x без разброса: корректировка ничего не даёт."}
+    theta = np.cov(x, y, ddof=1)[0, 1] / vx
     y_adj = y - theta * (x - x.mean())
-    rho = np.corrcoef(x, y)[0, 1]
+    rho = np.corrcoef(x, y)[0, 1] if np.var(y) > 0 else 0.0
     return {"y_adj": y_adj, "theta": float(theta), "variance_reduction": float(rho**2)}
 
 
@@ -498,17 +783,52 @@ def cuped_test(y: Sequence[float], x: Sequence[float], treat: Sequence[int],
     """CUPED-тест: y — метрика в тесте, x — та же или близкая метрика до теста,
     treat — 0 (контроль) / 1 (вариант). Возвращает Welch на скорректированной метрике
     и для сравнения — без корректировки.
+
+    Пропуски в x (новые пользователи без истории) допустимы: тогда используется регрессия
+    Лина с двумя ковариатами — x, заполненный средним, и индикатор «истории нет».
+    Это стандартный способ не выбрасывать новых пользователей. Пропуски в y не допускаются.
     """
-    y, x, t = _arr(y), _arr(x), np.asarray(treat).astype(bool)
+    y = _values(y, "y")
+    t = _treat(treat, len(y))
+    x = np.asarray(x, dtype=float).ravel()
+    if len(x) != len(y):
+        raise ValueError("y и x должны быть одной длины (одна строка = одна единица).")
+    miss = ~np.isfinite(x)
+    if miss.any():
+        if miss.all():
+            raise ValueError("x: истории нет ни у кого — CUPED невозможен, используйте cupac_test.")
+        xf = np.where(miss, x[~miss].mean(), x)
+        r = lin_test(y, t.astype(int), np.column_stack([xf, miss.astype(float)]), conf)
+        r.update({"method": "lin+missing_indicator", "share_missing_x": float(miss.mean()),
+                  "share_missing_x_a": float(miss[~t].mean()), "share_missing_x_b": float(miss[t].mean())})
+        return r
     c = cuped(y, x)
     adj = welch_test(c["y_adj"][~t], c["y_adj"][t], conf)
     raw = welch_test(y[~t], y[t], conf)
-    adj.update({"theta": c["theta"], "variance_reduction": 1 - (adj["se"] / raw["se"]) ** 2,
+    vr = 1 - (adj["se"] / raw["se"]) ** 2 if raw["se"] > 0 else 0.0
+    adj.update({"theta": c["theta"], "variance_reduction": vr, "method": "cuped",
                 "unadjusted": {k: raw[k] for k in ("diff", "ci", "se", "p_value")}})
-    # относительный эффект — к среднему контроля без корректировки
-    adj["relative_lift"] = adj["diff"] / raw["mean_a"] if raw["mean_a"] else float("nan")
-    adj["relative_ci"] = tuple(v / raw["mean_a"] for v in adj["ci"]) if raw["mean_a"] else (float("nan"),) * 2
+    adj.update(_relative_to_control(adj["diff"], adj["se"], y[~t], conf, max(vr, 0.0)))
     return adj
+
+
+def _relative_to_control(diff: float, se_diff: float, y_control: np.ndarray, conf: float,
+                         variance_reduction: float = 0.0) -> dict:
+    """Относительный эффект diff / mean_control с учётом неопределённости среднего контроля
+    (дельта-метод; ковариацию diff и среднего контроля учитываем через −var(mean_a))."""
+    ma = float(y_control.mean())
+    nan = float("nan")
+    if ma <= 0 or not math.isfinite(se_diff):
+        return {"relative_lift": nan, "relative_ci": (nan, nan)}
+    var_ma = y_control.var(ddof=1) / len(y_control)
+    rel = diff / ma
+    # Var(D/M) ≈ Var(D)/M² + D²Var(M)/M⁴ − 2D·Cov(D,M)/M³, D = Mb_adj − Ma_adj, M = Ma.
+    # Cov(D, M) = −Cov(Ma_adj, Ma) ≈ −Var(M)·(1 − снятая доля дисперсии).
+    c = var_ma * (1 - variance_reduction)
+    var_rel = se_diff**2 / ma**2 + diff**2 * var_ma / ma**4 + 2 * diff * c / ma**3
+    se_rel = math.sqrt(max(var_rel, 0.0))
+    z = _z(conf)
+    return {"relative_lift": rel, "relative_ci": (rel - z * se_rel, rel + z * se_rel)}
 
 
 def _ols_hc2(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -528,11 +848,18 @@ def lin_test(y: Sequence[float], treat: Sequence[int], X: Sequence | np.ndarray,
     ковариаты до теста, робастные ошибки HC2. Несколько ковариат сразу (история, источник
     трафика, страна, размер компании). Не хуже простого сравнения даже при плохой модели.
     """
-    y = _arr(y)
-    t = np.asarray(treat).astype(float)
+    y = _values(y, "y")
+    t = _treat(treat, len(y)).astype(float)
     X = _arr(X)
     if X.ndim == 1:
         X = X[:, None]
+    if X.shape[0] != len(y):
+        raise ValueError("X: число строк не совпадает с метрикой.")
+    if not np.isfinite(X).all():
+        raise ValueError("X: есть пропуски. Заполните их и добавьте индикатор пропуска отдельной колонкой "
+                         "(так делает cuped_test), или используйте cupac_test — бустинг понимает пропуски.")
+    if X.shape[1] * 2 + 2 > len(y) / 10:
+        raise ValueError("Слишком много ковариат для такой выборки (нужно ≥ 10 наблюдений на параметр).")
     Xc = X - X.mean(axis=0)
     D = np.column_stack([np.ones_like(y), t, Xc, Xc * t[:, None]])
     beta, cov = _ols_hc2(D, y)
@@ -541,10 +868,12 @@ def lin_test(y: Sequence[float], treat: Sequence[int], X: Sequence | np.ndarray,
     tc = stats.t.ppf(1 - (1 - conf) / 2, df)
     p = 2 * stats.t.sf(abs(est / se), df)
     raw = welch_test(y[t == 0], y[t == 1], conf)
-    return {"diff": est, "ci": (est - tc * se, est + tc * se), "se": se, "p_value": float(p),
-            "variance_reduction": 1 - (se / raw["se"]) ** 2,
-            "relative_lift": est / raw["mean_a"] if raw["mean_a"] else float("nan"),
-            "unadjusted": {k: raw[k] for k in ("diff", "ci", "se", "p_value")}}
+    vr = 1 - (se / raw["se"]) ** 2 if raw["se"] > 0 else 0.0
+    out = {"diff": est, "ci": (est - tc * se, est + tc * se), "se": se, "p_value": float(p),
+           "variance_reduction": vr, "method": "lin",
+           "unadjusted": {k: raw[k] for k in ("diff", "ci", "se", "p_value")}}
+    out.update(_relative_to_control(est, se, y[t == 0], conf, max(vr, 0.0)))
+    return out
 
 
 def post_stratification_test(y: Sequence[float], treat: Sequence[int], strata: Sequence,
@@ -552,9 +881,9 @@ def post_stratification_test(y: Sequence[float], treat: Sequence[int], strata: S
     """Пост-стратификация: эффект в каждой страте (страна, источник трафика, сегмент
     компании), взвешенный по доле страты во всей выборке. Страты — признаки ДО теста.
     """
-    y = _arr(y)
-    t = np.asarray(treat).astype(bool)
-    s = np.asarray(strata)
+    y = _values(y, "y")
+    t = _treat(treat, len(y))
+    s = _labels(strata, len(y), "strata")
     n = len(y)
     est, var = 0.0, 0.0
     rows = []
@@ -562,7 +891,8 @@ def post_stratification_test(y: Sequence[float], treat: Sequence[int], strata: S
         m = s == lvl
         ya, yb = y[m & ~t], y[m & t]
         if len(ya) < 2 or len(yb) < 2:
-            raise ValueError(f"В страте {lvl!r} меньше 2 наблюдений в группе — объедините страты.")
+            raise ValueError(f"В страте {lvl!r} меньше 2 наблюдений в группе — объедините мелкие страты "
+                             "(например, в «прочее») до анализа.")
         w = m.sum() / n
         d = yb.mean() - ya.mean()
         v = ya.var(ddof=1) / len(ya) + yb.var(ddof=1) / len(yb)
@@ -572,10 +902,15 @@ def post_stratification_test(y: Sequence[float], treat: Sequence[int], strata: S
     se = math.sqrt(var)
     z = _z(conf)
     raw = welch_test(y[~t], y[t], conf)
-    return {"diff": float(est), "ci": (est - z * se, est + z * se), "se": se,
-            "p_value": float(2 * stats.norm.sf(abs(est / se))),
-            "variance_reduction": 1 - (se / raw["se"]) ** 2, "strata": rows,
-            "unadjusted": {k: raw[k] for k in ("diff", "ci", "se", "p_value")}}
+    if se == 0:
+        raise ValueError("Внутри всех страт нет разброса: интервал не определён.")
+    vr = 1 - (se / raw["se"]) ** 2 if raw["se"] > 0 else 0.0
+    out = {"diff": float(est), "ci": (est - z * se, est + z * se), "se": se,
+           "p_value": float(2 * stats.norm.sf(abs(est / se))), "method": "post_stratification",
+           "variance_reduction": vr, "strata": rows,
+           "unadjusted": {k: raw[k] for k in ("diff", "ci", "se", "p_value")}}
+    out.update(_relative_to_control(float(est), se, y[~t], conf, max(vr, 0.0)))
+    return out
 
 
 def cupac_test(y: Sequence[float], X_pre: Sequence | np.ndarray, treat: Sequence[int],
@@ -587,11 +922,18 @@ def cupac_test(y: Sequence[float], X_pre: Sequence | np.ndarray, treat: Sequence
     иначе линейная), "gbm", "linear". Полезен, когда история метрики слабая или её нет
     (новые лиды), но есть много признаков: источник, кампания, устройство, отрасль, размер.
     """
-    y = _arr(y)
+    y = _values(y, "y")
     X = _arr(X_pre)
     if X.ndim == 1:
         X = X[:, None]
-    t = np.asarray(treat).astype(int)
+    if X.shape[0] != len(y):
+        raise ValueError("X_pre: число строк не совпадает с метрикой.")
+    t = _treat(treat, len(y)).astype(int)
+    if len(y) < 50 * n_folds:
+        raise ValueError(f"CUPAC на {len(y)} наблюдениях ненадёжен (нужно ≥ {50 * n_folds}); "
+                         "используйте cuped_test, lin_test или без корректировки.")
+    if np.isinf(X).any():
+        raise ValueError("X_pre: бесконечные значения.")
     rng = np.random.default_rng(seed)
     folds = rng.permutation(len(y)) % n_folds
     pred = np.empty_like(y)
@@ -611,9 +953,15 @@ def cupac_test(y: Sequence[float], X_pre: Sequence | np.ndarray, treat: Sequence
             m.fit(X[tr], y[tr])
             pred[te] = m.predict(X[te])
         else:
-            D = np.column_stack([np.ones(tr.sum()), X[tr]])
-            beta = np.linalg.lstsq(D, y[tr], rcond=None)[0]
-            pred[te] = np.column_stack([np.ones(te.sum()), X[te]]) @ beta
+            # линейная модель: пропуски признаков → среднее обучающей части + индикаторы пропуска
+            mu = np.nanmean(X[tr], axis=0)
+            mu = np.where(np.isfinite(mu), mu, 0.0)
+
+            def prep(Z):
+                miss = ~np.isfinite(Z)
+                return np.column_stack([np.ones(len(Z)), np.where(miss, mu, Z), miss.astype(float)])
+            beta = np.linalg.lstsq(prep(X[tr]), y[tr], rcond=None)[0]
+            pred[te] = prep(X[te]) @ beta
     r = cuped_test(y, pred, t, conf)
     r["model"] = "gbm" if use_gbm else "linear"
     r["prediction_r2"] = float(1 - np.var(y - pred) / np.var(y))
@@ -631,23 +979,37 @@ def compare_adjustments(y: Sequence[float], treat: Sequence[int],
     Выбор метода фиксируйте в дизайне ДО результатов; эта функция — для дизайна на
     исторических данных (A/A) или для прозрачного отчёта, а не для поиска «значимого» метода.
     """
-    y = _arr(y)
-    t = np.asarray(treat).astype(int)
+    y = _values(y, "y")
+    t = _treat(treat, len(y)).astype(int)
     out = {"naive": welch_test(y[t == 0], y[t == 1])}
+    skipped = {}
+
+    def attempt(name, fn):
+        try:
+            out[name] = fn()
+        except ValueError as e:  # метод неприменим к этим данным — сообщаем, а не падаем
+            skipped[name] = str(e)
+
     if x_pre is not None:
-        out["cuped"] = cuped_test(y, x_pre, t)
+        attempt("cuped", lambda: cuped_test(y, x_pre, t))
     covs = []
     if x_pre is not None:
-        covs.append(_arr(x_pre)[:, None])
+        xp = _arr(x_pre).ravel()
+        miss = ~np.isfinite(xp)
+        if not miss.all():
+            covs.append(np.where(miss, xp[~miss].mean(), xp)[:, None])
+            if miss.any():
+                covs.append(miss.astype(float)[:, None])
     if X is not None:
         Xa = _arr(X)
         covs.append(Xa[:, None] if Xa.ndim == 1 else Xa)
     if covs:
-        out["lin"] = lin_test(y, t, np.column_stack(covs))
+        C = np.column_stack(covs)
+        attempt("lin", lambda: lin_test(y, t, C))
         if include_cupac and X is not None:
-            out["cupac"] = cupac_test(y, np.column_stack(covs), t)
+            attempt("cupac", lambda: cupac_test(y, C, t))
     if strata is not None:
-        out["post_stratification"] = post_stratification_test(y, t, strata)
+        attempt("post_stratification", lambda: post_stratification_test(y, t, strata))
     table = []
     base_se = out["naive"]["se"]
     for k, r in out.items():
@@ -659,7 +1021,7 @@ def compare_adjustments(y: Sequence[float], treat: Sequence[int],
     else:
         rec = (f"{best['method']}: снимает {best['variance_reduction']:.0%} дисперсии "
                f"(нужная выборка меньше примерно на столько же процентов). Зафиксируйте метод в дизайне.")
-    return {"table": table, "recommendation": rec}
+    return {"table": table, "recommendation": rec, "skipped": skipped}
 
 
 # ======================================================================
@@ -704,7 +1066,9 @@ def adjust_pvalues(p_values: Sequence[float], method: str = "holm") -> list[floa
     """Скорректированные p-value: "bonferroni", "holm", "bh" (Бенджамини–Хохберг), "by"
     (Бенджамини–Иекутиели, при произвольной зависимости метрик). Сравнивайте с α как обычно.
     """
-    p = _arr(p_values)
+    p = _arr(p_values).ravel()
+    if not np.isfinite(p).all() or ((p < 0) | (p > 1)).any():
+        raise ValueError("p-value должны быть числами от 0 до 1 без пропусков (неоценённые метрики уберите явно).")
     m = len(p)
     order = np.argsort(p)
     ps = p[order]
@@ -724,22 +1088,34 @@ def adjust_pvalues(p_values: Sequence[float], method: str = "holm") -> list[floa
 
 
 def segment_effects(y: Sequence[float], treat: Sequence[int], segment: Sequence,
-                    method: str = "holm", conf: float = 0.95) -> dict:
+                    method: str = "holm", conf: float = 0.95, min_n: int = 30) -> dict:
     """Эффект по сегментам с поправкой на множественность и тест неоднородности.
 
     Тест неоднородности (Q Кокрена): различаются ли эффекты между сегментами сильнее,
     чем позволяет случай. Если p_heterogeneity большой — «эффект в одном сегменте» скорее шум.
-    y — непрерывная или 0/1 метрика на пользователя.
+    y — непрерывная или 0/1 метрика на пользователя. Сегменты, где в какой-то группе
+    меньше min_n единиц или нет разброса, не оцениваются (попадают в skipped): их «эффект» — шум.
+    Сегмент — признак ДО назначения (источник, страна, размер компании), не поведение в тесте.
     """
-    y = _arr(y)
-    t = np.asarray(treat).astype(bool)
-    s = np.asarray(segment)
-    rows = []
+    y = _values(y, "y")
+    t = _treat(treat, len(y))
+    s = _labels(segment, len(y), "segment")
+    rows, skipped = [], []
     for lvl in np.unique(s):
         m = s == lvl
+        na, nb = int((m & ~t).sum()), int((m & t).sum())
+        if min(na, nb) < max(min_n, 2):
+            skipped.append({"segment": lvl, "n_a": na, "n_b": nb, "reason": f"меньше {min_n} в группе"})
+            continue
         r = welch_test(y[m & ~t], y[m & t], conf)
+        if not r["se"] > 0:
+            skipped.append({"segment": lvl, "n_a": na, "n_b": nb, "reason": "нет разброса"})
+            continue
         rows.append({"segment": lvl, "n_a": r["n_a"], "n_b": r["n_b"], "diff": r["diff"],
                      "ci": r["ci"], "se": r["se"], "p_value": r["p_value"]})
+    if not rows:
+        return {"segments": [], "skipped": skipped, "method": method,
+                "q_statistic": float("nan"), "p_heterogeneity": float("nan")}
     adj = adjust_pvalues([r["p_value"] for r in rows], method)
     for r, a in zip(rows, adj):
         r["p_adjusted"] = a
@@ -748,7 +1124,8 @@ def segment_effects(y: Sequence[float], treat: Sequence[int], segment: Sequence,
     pooled = (w * d).sum() / w.sum()
     q = float((w * (d - pooled) ** 2).sum())
     p_het = float(stats.chi2.sf(q, len(rows) - 1)) if len(rows) > 1 else float("nan")
-    return {"segments": rows, "method": method, "q_statistic": q, "p_heterogeneity": p_het}
+    return {"segments": rows, "skipped": skipped, "method": method, "q_statistic": q,
+            "p_heterogeneity": p_het}
 
 
 # ======================================================================
@@ -763,6 +1140,8 @@ def msprt_test(diff: float, var: float, tau: float, alpha: float = 0.05) -> dict
     правдоподобия Λ, «мгновенный» always-valid p = min(1, 1/Λ) и anytime-valid интервал.
     Для серии проверок используйте msprt_sequence: p-value берётся как минимум по времени.
     """
+    if not (var > 0 and math.isfinite(var) and tau > 0 and math.isfinite(diff)):
+        raise ValueError("mSPRT: нужны конечная оценка, дисперсия > 0 и tau > 0.")
     t2 = tau**2
     log_lam = 0.5 * math.log(var / (var + t2)) + t2 * diff**2 / (2 * var * (var + t2))
     p = min(1.0, math.exp(-log_lam)) if log_lam < 700 else 0.0
@@ -772,16 +1151,30 @@ def msprt_test(diff: float, var: float, tau: float, alpha: float = 0.05) -> dict
 
 
 def msprt_sequence(diffs: Sequence[float], variances: Sequence[float], tau: float,
-                   alpha: float = 0.05) -> list[dict]:
+                   alpha: float = 0.05, n_per_arm: Sequence[float] | None = None,
+                   min_n: int = 200) -> list[dict]:
     """Серия проверок mSPRT (например, ежедневно, накопительно с начала теста).
 
     p_value — always-valid (неубывающая уверенность: минимум по всем прошлым проверкам);
     ci — пересечение всех прошлых anytime-valid интервалов. Останавливаться можно в любой
     момент, когда p ≤ α, и ошибка первого рода остаётся ≤ α.
+
+    n_per_arm — размер меньшей группы на каждой проверке. Проверки, где он меньше min_n,
+    показываются, но не учитываются: на малых n оценка дисперсии шумная и гарантия mSPRT
+    (она выведена для известной дисперсии) нарушается. Пропуск ранних проверок гарантию
+    не портит. Дни без данных (сбой) пропускайте, а не подавайте нули.
     """
+    diffs, variances = list(diffs), list(variances)
+    if len(diffs) != len(variances) or (n_per_arm is not None and len(n_per_arm) != len(diffs)):
+        raise ValueError("diffs, variances и n_per_arm должны быть одной длины.")
     out, p_run = [], 1.0
     lo, hi = -math.inf, math.inf
     for i, (d, v) in enumerate(zip(diffs, variances), start=1):
+        if n_per_arm is not None and n_per_arm[i - 1] < min_n:
+            out.append({"look": i, "diff": d, "se": math.sqrt(v) if v > 0 else float("nan"),
+                        "p_value": p_run, "ci": (lo, hi), "reject": False,
+                        "note": f"меньше {min_n} в группе: проверка не учитывается"})
+            continue
         r = msprt_test(d, v, tau, alpha)
         p_run = min(p_run, r["p_value"])
         lo, hi = max(lo, r["ci"][0]), min(hi, r["ci"][1])
@@ -839,9 +1232,16 @@ def gsd_boundaries(looks: int | Sequence[float] = 3, alpha: float = 0.05,
     Возвращает z-границы и номинальные p-value: на проверке k останавливаемся,
     если |z| ≥ z_k (p ≤ nominal_p_k).
     """
-    t = [i / looks for i in range(1, looks + 1)] if isinstance(looks, int) else list(looks)
-    if abs(t[-1] - 1) > 1e-9:
-        raise ValueError("последняя доля информации должна быть 1.0")
+    if isinstance(looks, int):
+        if looks < 1:
+            raise ValueError("looks ≥ 1")
+        t = [i / looks for i in range(1, looks + 1)]
+    else:
+        t = [float(x) for x in looks]
+    if not t or abs(t[-1] - 1) > 1e-9 or any(b <= a for a, b in zip(t, t[1:])) or t[0] <= 0:
+        raise ValueError("Доли информации должны строго возрастать в (0, 1] и заканчиваться 1.0. "
+                         "Если фактическая проверка пришлась не на плановую долю, пересчитайте границы "
+                         "с фактическими долями (alpha spending это допускает).")
     bounds: list[float] = []
     spent_prev = 0.0
     for k, tk in enumerate(t):

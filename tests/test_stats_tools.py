@@ -319,6 +319,223 @@ def test_ratio_sparse_bootstrap():
            and np.isnan(result["ci"][0]) and np.isnan(result["p_value"]), str(result))
 
 
+# ---------------- стресс-сценарии: грязные данные ----------------
+
+def _daily(rng, days=28, n_day=1000, p_a=0.03, lift=1.0, outage=None, outage_keep=0.3):
+    """Дневные агрегаты теста. outage=(start, end, 'b'|'both') — потеря событий трекинга."""
+    import datetime as dt
+    d0 = dt.date(2026, 11, 1)
+    dates, na, nb, ea, eb = [], [], [], [], []
+    for k in range(days):
+        a = rng.binomial(2 * n_day, 0.5)
+        b = 2 * n_day - a
+        xa, xb = rng.binomial(a, p_a), rng.binomial(b, p_a * lift)
+        if outage and outage[0] <= k <= outage[1]:
+            xb = rng.binomial(xb, outage_keep)
+            if outage[2] == "both":
+                xa = rng.binomial(xa, outage_keep)
+        dates.append(d0 + dt.timedelta(days=k)); na.append(a); nb.append(b); ea.append(xa); eb.append(xb)
+    return dates, np.array(na), np.array(nb), np.array(ea), np.array(eb)
+
+
+def test_dq_asymmetric_outage_flagged_and_fixed():
+    rng = np.random.default_rng(21)
+    dates, na, nb, ea, eb = _daily(rng, n_day=3000, outage=(10, 12, "b"), outage_keep=0.2)
+    rep = st.data_quality_report(dates, na, nb, ea, eb)
+    flagged = {r["date"] for r in rep["flagged_days"] if "event_asymmetry" in r["flags"]}
+    expected = {str(dates[k]) for k in (10, 11, 12)}
+    naive = st.two_prop_test(ea.sum(), na.sum(), eb.sum(), nb.sum())
+    keep = np.array([str(x) not in flagged for x in dates])
+    fixed = st.two_prop_test(ea[keep].sum(), na[keep].sum(), eb[keep].sum(), nb[keep].sum())
+    ok = expected <= flagged and len(flagged) <= 4 and naive["ci"][1] < 0 and fixed["ci"][0] < 0 < fixed["ci"][1]
+    report("Сбой трекинга в B на 3 дня: найден и исправлен", ok,
+           f"флаги {sorted(flagged)}; эффект до {naive['diff']:+.4f}, после {fixed['diff']:+.4f}")
+
+
+def test_dq_no_false_alarm_with_real_effect():
+    rng = np.random.default_rng(22)
+    sims, alarms = 200, 0
+    for _ in range(sims):
+        dates, na, nb, ea, eb = _daily(rng, lift=1.25)
+        rep = st.data_quality_report(dates, na, nb, ea, eb)
+        alarms += any({"event_asymmetry", "srm_day"} & set(r["flags"]) for r in rep["days"])
+    rate = alarms / sims
+    report("Постоянный эффект +25% не принимается за сбой", rate < 0.08,
+           f"тестов с ложным флагом {rate:.1%} (28 дней × 2 проверки, порог p<0.001)")
+
+
+def test_dq_symmetric_gap_and_missing_day():
+    rng = np.random.default_rng(23)
+    dates, na, nb, ea, eb = _daily(rng)
+    na[5], nb[5] = na[5] // 10, nb[5] // 10   # провал трафика в обеих группах
+    keep = [i for i in range(len(dates)) if i != 9]  # день 9 не выгрузился
+    rep = st.data_quality_report([dates[i] for i in keep], na[keep], nb[keep], ea[keep], eb[keep])
+    low = [r["date"] for r in rep["flagged_days"] if "low_volume" in r["flags"]]
+    ok = rep["missing_days"] == [str(dates[9])] and low == [str(dates[5])]
+    report("Пропавший день и общий провал объёма видны", ok, f"нет дня {rep['missing_days']}, провал {low}")
+
+
+def test_winsorize_whale_and_aa_validity():
+    rng = np.random.default_rng(24)
+    n = 4000
+    a = rng.lognormal(3, 1, n) * rng.binomial(1, 0.05, n)
+    b = rng.lognormal(3, 1, n) * rng.binomial(1, 0.05, n)
+    b[0] = 250_000.0  # одна оптовая сделка
+    raw = st.welch_test(a, b)
+    pooled = np.concatenate([a, b])
+    cap = st.winsorize(pooled, 0.98, reference=pooled[pooled > 0])["upper_cap"]
+    w = st.welch_test(np.minimum(a, cap), np.minimum(b, cap))
+    sims, cover = 600, 0
+    for _ in range(sims):
+        a = rng.lognormal(3, 1.5, 3000) * rng.binomial(1, 0.05, 3000)
+        b = rng.lognormal(3, 1.5, 3000) * rng.binomial(1, 0.05, 3000)
+        pool = np.concatenate([a, b])
+        c = st.winsorize(pool, 0.97, reference=pool[pool > 0])["upper_cap"]
+        r = st.welch_test(np.minimum(a, c), np.minimum(b, c))
+        cover += r["ci"][0] <= 0 <= r["ci"][1]
+    c = cover / sims
+    ok = abs(raw["relative_lift"]) > 0.5 and abs(w["relative_lift"]) < 0.25 and 0.93 <= c <= 0.97
+    report("Одна крупная сделка: winsorize по общим данным, A/A покрытие", ok,
+           f"эффект без ограничения {raw['relative_lift']:+.0%}, с ограничением {w['relative_lift']:+.0%}; покрытие {c:.3f}")
+
+
+def test_cuped_missing_history():
+    rng = np.random.default_rng(25)
+    sims, cover, vr = 400, 0, []
+    for _ in range(sims):
+        n = 3000
+        x = rng.gamma(2, 50, n)
+        t = rng.integers(0, 2, n)
+        y = 0.8 * x + rng.normal(0, 30, n)
+        x_obs = np.where(rng.random(n) < 0.4, np.nan, x)  # 40% новых без истории
+        r = st.cuped_test(y, x_obs, t)
+        cover += r["ci"][0] <= 0 <= r["ci"][1]
+        vr.append(r["variance_reduction"])
+    c = cover / sims
+    report("CUPED при 40% пользователей без истории", 0.93 <= c <= 0.97 and np.mean(vr) > 0.3,
+           f"покрытие {c:.3f}, снято дисперсии {np.mean(vr):.0%}, метод {r['method']}")
+
+
+def test_cuped_relative_ci_coverage():
+    rng = np.random.default_rng(26)
+    sims, cover = 600, 0
+    for _ in range(sims):
+        n = 4000
+        x = rng.gamma(2, 50, n)
+        t = rng.integers(0, 2, n)
+        base = 0.8 * x + 20 + rng.normal(0, 30, n)
+        y = base * np.where(t == 1, 1.05, 1.0)
+        r = st.cuped_test(y, x, t)
+        cover += r["relative_ci"][0] <= 0.05 <= r["relative_ci"][1]
+    c = cover / sims
+    report("CUPED: интервал относительного эффекта (+5%)", 0.93 <= c <= 0.97, f"покрытие {c:.3f}")
+
+
+def test_mature_units():
+    import datetime as dt
+    d = [dt.date(2026, 11, 1) + dt.timedelta(days=k) for k in range(30)]
+    r = st.mature_units(d, "2026-11-30", 14, treat=[k % 2 for k in range(30)])
+    ok = r["n_mature"] == 16 and r["last_assignment_date_to_include"] == "2026-11-16"
+    report("Созревание: только единицы с закрытым окном 14 дней", ok, f"{r['n_mature']} из 30")
+
+
+def test_balance_spend_post_click():
+    rng = np.random.default_rng(27)
+    n = 20000
+    t = rng.integers(0, 2, n)
+    cpc = rng.gamma(2, 0.3, n)
+    ok_case = st.balance_check({"spend": cpc}, t)
+    biased = st.balance_check({"spend": cpc * np.where(t == 1, 1.1, 1.0)}, t)
+    report("Баланс расходов при сплите после клика", (not ok_case["any_flag"]) and biased["any_flag"],
+           f"честный сплит SMD {ok_case['rows'][0]['smd']:+.3f}; B дороже на 10%: p {biased['rows'][0]['p_value']:.1e}")
+
+
+def test_msprt_rare_conversions_min_n():
+    rng = np.random.default_rng(28)
+    sims, rej = 1000, 0
+    for _ in range(sims):
+        diffs, vars_, ns = [], [], []
+        xa = xb = na = nb = 0
+        for day in range(30):
+            a, b = 150, 150
+            xa += rng.binomial(a, 0.02); xb += rng.binomial(b, 0.02); na += a; nb += b
+            pa, pb = xa / na, xb / nb
+            v = pa * (1 - pa) / na + pb * (1 - pb) / nb
+            if v <= 0:
+                v = 1e-12
+            diffs.append(pb - pa); vars_.append(v); ns.append(min(na, nb))
+        rej += st.msprt_sequence(diffs, vars_, tau=0.01, n_per_arm=ns, min_n=1000)[-1]["reject"]
+    r = rej / sims
+    report("mSPRT на редких конверсиях (2%) с отсечкой ранних проверок", r <= 0.05, f"ошибка I рода {r:.3f}")
+
+
+def test_edge_inputs_fail_loudly():
+    import warnings
+    nan = float("nan")
+    cases = [
+        lambda: st.welch_test([1, nan, 3], [2, 3, 4]),
+        lambda: st.welch_test([1], [2, 3]),
+        lambda: st.cuped_test([1, 2, 3, 4], [1, 2, 3, 4], [1, 1, 1, 1]),
+        lambda: st.adjust_pvalues([0.01, nan]),
+        lambda: st.msprt_test(0.1, 0.0, 0.1),
+        lambda: st.gsd_boundaries([0.5, 0.3, 1.0]),
+        lambda: st.srm_check([0, 0]),
+        lambda: st.mde_means(1, 0),
+        lambda: st.lin_test([1, 2, 3, 4, 5, 6], [0, 0, 0, 1, 1, 1], [1, 2, nan, 4, 5, 6]),
+        lambda: st.winsorize(list(range(100)) + [10_000], 0.999),
+    ]
+    bad = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for i, f in enumerate(cases):
+            try:
+                f()
+                bad.append(f"{i}: нет ошибки")
+            except ValueError:
+                pass
+            except Exception as e:  # падение без понятного сообщения
+                bad.append(f"{i}: {type(e).__name__}")
+    report("Плохие входные данные дают понятную ошибку, а не NaN или падение", not bad, "; ".join(bad) or "10 случаев")
+
+
+def test_post_click_cpa_readme_example():
+    r = st.post_click_cpa(6000, 10000, 300, 6600, 10000, 360)
+    ok = r["cpc_flag"] and abs(r["cpa_relative_change"] + 1 / 6) < 1e-9 and r["cpa_relative_ci"][1] < 0
+    report("CPA после клика: пример из README", ok,
+           f"расход на пользователя различается на {r['cpc_gap']:+.0%} → флаг; CPA по общему CPC "
+           f"{r['cpa_relative_change']:+.1%} (ДИ {r['cpa_relative_ci'][0]:+.1%}…{r['cpa_relative_ci'][1]:+.1%})")
+
+
+def test_post_click_cpa_coverage():
+    rng = np.random.default_rng(29)
+    sims, cover, flags = 2000, 0, 0
+    true_change = 0.03 / 0.036 - 1
+    for _ in range(sims):
+        n = 10000
+        xa, xb = rng.binomial(n, 0.03), rng.binomial(n, 0.036)
+        sa, sb = rng.gamma(2, 0.3, n).sum(), rng.gamma(2, 0.3, n).sum()
+        r = st.post_click_cpa(sa, n, xa, sb, n, xb)
+        cover += r["cpa_relative_ci"][0] <= true_change <= r["cpa_relative_ci"][1]
+        flags += r["cpc_flag"]
+    report("CPA после клика: покрытие интервала, ложные флаги CPC", 0.935 <= cover / sims <= 0.965 and flags / sims < 0.01,
+           f"покрытие {cover / sims:.3f}, ложных флагов {flags / sims:.1%}")
+
+
+def test_unequal_split_vs_statsmodels():
+    from statsmodels.stats.power import NormalIndPower
+    n = st.sample_size_means(sd=120, mde_abs=10, ratio=9)
+    ref = NormalIndPower().solve_power(effect_size=10 / 120, alpha=0.05, power=0.8, ratio=9)
+    rng = np.random.default_rng(30)
+    na = st.sample_size_two_props(0.03, 0.036, ratio=9)
+    nb = math.ceil(9 * na)
+    sims, rej = 2000, 0
+    for _ in range(sims):
+        rej += st.two_prop_test(rng.binomial(na, 0.03), na, rng.binomial(nb, 0.036), nb)["p_value"] < 0.05
+    pw = rej / sims
+    report("Неравный сплит (холдаут 10%): выборка и мощность", abs(n - math.ceil(ref)) <= 1 and 0.77 <= pw <= 0.83,
+           f"средние {n} vs statsmodels {ref:.1f}; доли: контроль {na}, вариант {nb}, мощность {pw:.2f}")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in list(globals().items()) if k.startswith("test_")]
     failed = 0
