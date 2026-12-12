@@ -1,0 +1,6 @@
+{
+  "name": "ab-test-marketing",
+  "version": "1.0.0",
+  "description": "A/B-тесты для маркетинга: поэтапный диалог от discovery до решения и расчёты для любых метрик (ROAS, CPA, средний чек), CUPED/CUPAC, поправки, mSPRT, гео-тесты.",
+  "author": { "name": "ttyupina109-debug" }
+}

@@ -1,0 +1,6 @@
+interface:
+  display_name: "A/B-тесты для маркетинга"
+  short_description: "Дизайн и разбор A/B-тестов: ROAS, CPA, CUPED, mSPRT, гео-тесты"
+  default_prompt: "Помоги спроектировать A/B-тест для лендинга: "
+policy:
+  allow_implicit_invocation: true

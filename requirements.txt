@@ -1,0 +1,7 @@
+numpy>=1.24
+scipy>=1.10
+# необязательно: CUPAC на градиентном бустинге
+scikit-learn>=1.3
+# только для тестов
+statsmodels>=0.14
+pytest>=7

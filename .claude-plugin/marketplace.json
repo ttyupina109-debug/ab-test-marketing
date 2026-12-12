@@ -1,0 +1,11 @@
+{
+  "name": "ab-test-marketing",
+  "owner": { "name": "ttyupina109-debug" },
+  "plugins": [
+    {
+      "name": "ab-test-marketing",
+      "source": "./",
+      "description": "A/B-тесты для маркетинга: дизайн и разбор экспериментов с проверенными расчётами."
+    }
+  ]
+}

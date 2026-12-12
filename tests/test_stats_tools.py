@@ -1,0 +1,310 @@
+"""Проверка формул stats_tools.py: сверка со scipy/statsmodels и симуляции.
+
+Запуск:  pip install numpy scipy statsmodels scikit-learn pytest
+         pytest -q tests/            (или: python tests/test_stats_tools.py — печатает сводку)
+"""
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+from scipy import stats
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/ab-test-marketing/scripts"))
+import stats_tools as st  # noqa: E402
+
+RESULTS = []
+
+
+def report(name, ok, detail):
+    RESULTS.append((name, ok, detail))
+    assert ok, f"{name}: {detail}"
+
+
+# ---------------- сверка с библиотеками ----------------
+
+def test_welch_vs_scipy():
+    rng = np.random.default_rng(1)
+    a, b = rng.lognormal(3, 1, 800), rng.lognormal(3.1, 1.2, 700)
+    r = st.welch_test(a, b)
+    ref = stats.ttest_ind(b, a, equal_var=False)
+    ci = ref.confidence_interval()
+    ok = abs(r["p_value"] - ref.pvalue) < 1e-10 and abs(r["ci"][0] - ci.low) < 1e-8 and abs(r["ci"][1] - ci.high) < 1e-8
+    report("Welch = scipy.ttest_ind", ok, f"p {r['p_value']:.6f} vs {ref.pvalue:.6f}")
+
+
+def test_two_prop_vs_statsmodels():
+    from statsmodels.stats.proportion import proportions_ztest
+    r = st.two_prop_test(450, 1000, 500, 1000)
+    z, p = proportions_ztest([500, 450], [1000, 1000])
+    report("z-тест долей = statsmodels", abs(r["p_value"] - p) < 1e-10, f"p {r['p_value']:.6f} vs {p:.6f}")
+
+
+def test_sample_size_means_vs_statsmodels():
+    from statsmodels.stats.power import NormalIndPower
+    n = st.sample_size_means(sd=120, mde_abs=10)
+    ref = NormalIndPower().solve_power(effect_size=10 / 120, alpha=0.05, power=0.8)
+    report("Выборка для средних = statsmodels", abs(n - math.ceil(ref)) <= 1, f"{n} vs {ref:.1f}")
+
+
+def test_sample_size_props_known():
+    n = st.sample_size_two_props(0.45, 0.50)
+    report("Выборка для долей (пример ab-test-guide 45→50%)", 1560 <= n <= 1570, f"{n}")
+
+
+def test_adjust_pvalues_vs_statsmodels():
+    from statsmodels.stats.multitest import multipletests
+    rng = np.random.default_rng(3)
+    p = np.concatenate([rng.uniform(0, 0.01, 4), rng.uniform(0, 1, 16)])
+    ok = True
+    for m_ours, m_sm in [("bonferroni", "bonferroni"), ("holm", "holm"), ("bh", "fdr_bh"), ("by", "fdr_by")]:
+        ours = np.array(st.adjust_pvalues(p, m_ours))
+        ref = multipletests(p, method=m_sm)[1]
+        ok &= np.allclose(ours, ref)
+    ok &= st.holm(list(p)) == list(multipletests(p, method="holm")[0])
+    ok &= st.benjamini_hochberg(list(p)) == list(multipletests(p, method="fdr_bh")[0])
+    ok &= st.bonferroni(list(p)) == list(multipletests(p, method="bonferroni")[0])
+    report("Бонферрони/Холм/BH/BY = statsmodels", ok, "20 p-value")
+
+
+def test_lin_vs_statsmodels():
+    import statsmodels.api as sm
+    rng = np.random.default_rng(4)
+    n = 3000
+    X = rng.normal(size=(n, 2))
+    t = rng.integers(0, 2, n)
+    y = 5 + 0.3 * t + X @ [2, -1] + 0.5 * t * X[:, 0] + rng.normal(size=n)
+    r = st.lin_test(y, t, X)
+    Xc = X - X.mean(0)
+    D = sm.add_constant(np.column_stack([t, Xc, Xc * t[:, None]]))
+    fit = sm.OLS(y, D).fit(cov_type="HC2")
+    ok = abs(r["diff"] - fit.params[1]) < 1e-10 and abs(r["se"] - fit.bse[1]) < 1e-10
+    report("Лин (HC2) = statsmodels OLS", ok, f"se {r['se']:.6f} vs {fit.bse[1]:.6f}")
+
+
+def test_post_strat_equals_lin_dummies():
+    rng = np.random.default_rng(5)
+    n = 4000
+    s = rng.choice(["google", "meta", "linkedin", "organic"], n, p=[.4, .3, .1, .2])
+    base = {"google": 10, "meta": 6, "linkedin": 20, "organic": 3}
+    t = rng.integers(0, 2, n)
+    y = np.array([base[k] for k in s]) + 1.0 * t + rng.normal(0, 4, n)
+    ps = st.post_stratification_test(y, t, s)
+    dummies = np.column_stack([(s == k).astype(float) for k in ["meta", "linkedin", "organic"]])
+    lin = st.lin_test(y, t, dummies)
+    ok = abs(ps["diff"] - lin["diff"]) < 1e-9 and abs(ps["se"] / lin["se"] - 1) < 0.02
+    report("Пост-стратификация = Лин с дамми страт", ok,
+           f"{ps['diff']:.4f} vs {lin['diff']:.4f}; снято дисперсии {ps['variance_reduction']:.0%}")
+
+
+def test_cuped_vs_ancova():
+    import statsmodels.api as sm
+    rng = np.random.default_rng(6)
+    n = 5000
+    x = rng.gamma(2, 50, n)
+    t = rng.integers(0, 2, n)
+    y = 0.8 * x + 5 * t + rng.normal(0, 30, n)
+    r = st.cuped_test(y, x, t)
+    fit = sm.OLS(y, sm.add_constant(np.column_stack([t, x]))).fit()
+    ok = abs(r["diff"] - fit.params[1]) < 0.05 * abs(fit.params[1]) and abs(r["se"] / fit.bse[1] - 1) < 0.03
+    report("CUPED ≈ ANCOVA (statsmodels)", ok,
+           f"{r['diff']:.3f} vs {fit.params[1]:.3f}; снято дисперсии {r['variance_reduction']:.0%}")
+
+
+# ---------------- симуляции ----------------
+
+def _aa_sessions(rng, n_users, lift=1.0):
+    """Пользователи с разным числом сессий и своей склонностью к заявке (кластеризация)."""
+    sessions = rng.geometric(0.3, n_users)
+    p_user = np.minimum(rng.beta(0.5, 10, n_users) * lift, 1)
+    leads = rng.binomial(sessions, p_user)
+    return leads.astype(float), sessions.astype(float)
+
+
+def test_ratio_delta_coverage():
+    rng = np.random.default_rng(7)
+    sims, cover_delta, cover_naive = 2000, 0, 0
+    for _ in range(sims):
+        la, sa = _aa_sessions(rng, 1500)
+        lb, sb = _aa_sessions(rng, 1500)
+        r = st.ratio_delta_test(la, sa, lb, sb)
+        cover_delta += r["ci"][0] <= 0 <= r["ci"][1]
+        # наивно: каждая сессия — независимое наблюдение
+        x_a, n_a, x_b, n_b = la.sum(), sa.sum(), lb.sum(), sb.sum()
+        pa, pb = x_a / n_a, x_b / n_b
+        se = math.sqrt(pa * (1 - pa) / n_a + pb * (1 - pb) / n_b)
+        cover_naive += abs(pb - pa) <= 1.96 * se
+    cd, cn = cover_delta / sims, cover_naive / sims
+    report("Дельта-метод: покрытие 95% ДИ в A/A", 0.935 <= cd <= 0.965,
+           f"дельта {cd:.3f}, наивный по сессиям {cn:.3f}")
+
+
+def test_bootstrap_matches_delta():
+    rng = np.random.default_rng(8)
+    rev_a = rng.lognormal(4, 1.5, 3000) * rng.binomial(1, 0.2, 3000)
+    rev_b = rng.lognormal(4.05, 1.5, 3000) * rng.binomial(1, 0.2, 3000)
+    cost_a, cost_b = rng.gamma(2, 5, 3000), rng.gamma(2, 5, 3000)
+    d = st.ratio_delta_test(rev_a, cost_a, rev_b, cost_b)
+    b = st.bootstrap_ratio_test(rev_a, cost_a, rev_b, cost_b, n_boot=5000)
+    ok = abs(b["se"] / d["se"] - 1) < 0.08
+    report("Бутстреп ROAS ≈ дельта-метод", ok, f"SE бутстреп {b['se']:.4f} vs дельта {d['se']:.4f}")
+
+
+def test_sample_size_ratio_power():
+    rng = np.random.default_rng(9)
+    hist_l, hist_s = _aa_sessions(rng, 20000)
+    plan = st.sample_size_ratio(hist_l, hist_s, mde_rel=0.10)
+    n = plan["n_per_group"]
+    sims, rej = 1000, 0
+    for _ in range(sims):
+        la, sa = _aa_sessions(rng, n)
+        lb, sb = _aa_sessions(rng, n, lift=1.10)  # +10% к склонности оставить заявку
+        rej += st.ratio_delta_test(la, sa, lb, sb)["p_value"] < 0.05
+    pw = rej / sims
+    report("Выборка для отношения даёт мощность ≈80%", 0.74 <= pw <= 0.86, f"n={n}, мощность {pw:.2f}")
+
+
+def test_cpa_coverage():
+    rng = np.random.default_rng(10)
+    sims, cover = 4000, 0
+    true_ratio = 1.0
+    for _ in range(sims):
+        ca, cb = rng.poisson(120), rng.poisson(120)
+        r = st.cpa_test(5000, max(ca, 1), 5000, max(cb, 1))
+        cover += r["relative_ci"][0] <= true_ratio - 1 <= r["relative_ci"][1]
+    c = cover / sims
+    report("CPA-тест: покрытие при пуассоновских конверсиях", 0.935 <= c <= 0.965, f"{c:.3f}")
+
+
+def test_msprt_type1_and_naive_peeking():
+    rng = np.random.default_rng(11)
+    sims, looks, per_look = 2000, 30, 200
+    rej_m, rej_naive = 0, 0
+    for _ in range(sims):
+        a = rng.normal(0, 1, looks * per_look)
+        b = rng.normal(0, 1, looks * per_look)
+        ca, cb = np.cumsum(a), np.cumsum(b)
+        ca2, cb2 = np.cumsum(a**2), np.cumsum(b**2)
+        diffs, vars_ = [], []
+        for k in range(1, looks + 1):
+            n = k * per_look
+            ma, mb = ca[n - 1] / n, cb[n - 1] / n
+            va = (ca2[n - 1] / n - ma**2) / n
+            vb = (cb2[n - 1] / n - mb**2) / n
+            diffs.append(mb - ma)
+            vars_.append(va + vb)
+        seq = st.msprt_sequence(diffs, vars_, tau=0.1)
+        rej_m += seq[-1]["reject"]
+        rej_naive += any(abs(d) / math.sqrt(v) > 1.96 for d, v in zip(diffs, vars_))
+    pm, pn = rej_m / sims, rej_naive / sims
+    report("mSPRT: ошибка I рода ≤ 5% при 30 подглядываниях", pm <= 0.055,
+           f"mSPRT {pm:.3f}, наивное подглядывание {pn:.3f}")
+
+
+def test_msprt_power():
+    rng = np.random.default_rng(12)
+    sims, rej = 500, 0
+    for _ in range(sims):
+        a = rng.normal(0, 1, 6000)
+        b = rng.normal(0.1, 1, 6000)
+        diffs, vars_ = [], []
+        for n in range(200, 6001, 200):
+            diffs.append(b[:n].mean() - a[:n].mean())
+            vars_.append(a[:n].var() / n + b[:n].var() / n)
+        rej += st.msprt_sequence(diffs, vars_, tau=0.1)[-1]["reject"]
+    pw = rej / sims
+    report("mSPRT: мощность на эффекте 0.1σ, n=6000", pw > 0.6, f"{pw:.2f} (фикс. тест ≈ 0.99)")
+
+
+def test_gsd_boundaries_known():
+    g = st.gsd_boundaries(5, 0.05, "obf")
+    ref = [4.877, 3.357, 2.680, 2.290, 2.031]  # gsDesign sfLDOF / rpact asOF, K=5, двусторонний α=0.05
+    ok = all(abs(a - b) < 0.01 for a, b in zip(g["z_bounds"], ref))
+    report("GSD O'Brien–Fleming (K=5) = опубликованные границы", ok,
+           ", ".join(f"{z:.3f}" for z in g["z_bounds"]))
+
+
+def test_gsd_alpha_simulation():
+    rng = np.random.default_rng(13)
+    for spending in ("obf", "pocock"):
+        g = st.gsd_boundaries(4, 0.05, spending)
+        sims = 200_000
+        inc = rng.normal(size=(sims, 4)) * math.sqrt(0.25)
+        s = np.cumsum(inc, axis=1)
+        z = s / np.sqrt(np.array(g["info_fractions"]))
+        rej = (np.abs(z) >= np.array(g["z_bounds"])).any(axis=1).mean()
+        report(f"GSD {spending}: общий α по симуляции", abs(rej - 0.05) < 0.003, f"{rej:.4f}")
+
+
+def test_gsd_inflation():
+    obf = st.gsd_sample_inflation(3, spending="obf")
+    poc = st.gsd_sample_inflation(5, spending="pocock")
+    report("GSD: рост максимальной выборки", 1.0 < obf < 1.05 and 1.15 < poc < 1.30,
+           f"OBF K=3 ×{obf:.3f}, Pocock K=5 ×{poc:.3f}")
+
+
+def test_cupac_nonlinear():
+    rng = np.random.default_rng(14)
+    n = 4000
+    X = rng.normal(size=(n, 4))
+    t = rng.integers(0, 2, n)
+    y = 50 + 20 * np.sin(X[:, 0]) * (X[:, 1] > 0) + 10 * X[:, 2] ** 2 + 2 * t + rng.normal(0, 5, n)
+    cu = st.cupac_test(y, X, t)
+    li = st.lin_test(y, t, X)
+    ok = cu["variance_reduction"] > li["variance_reduction"] + 0.2
+    report("CUPAC снимает больше дисперсии, чем линейная модель (нелинейные данные)", ok,
+           f"CUPAC {cu['variance_reduction']:.0%} vs Лин {li['variance_reduction']:.0%}")
+
+
+def test_cupac_aa_coverage():
+    rng = np.random.default_rng(15)
+    sims, cover = 150, 0
+    for _ in range(sims):
+        n = 1500
+        X = rng.normal(size=(n, 3))
+        t = rng.integers(0, 2, n)
+        y = 10 * np.sin(X[:, 0]) + 5 * X[:, 1] ** 2 + rng.normal(0, 3, n)
+        r = st.cupac_test(y, X, t)
+        cover += r["ci"][0] <= 0 <= r["ci"][1]
+    c = cover / sims
+    report("CUPAC: покрытие в A/A (150 симуляций)", 0.90 <= c <= 0.99, f"{c:.3f}")
+
+
+def test_compare_adjustments_runs():
+    rng = np.random.default_rng(16)
+    n = 3000
+    x = rng.gamma(2, 50, n)
+    s = rng.choice(["smb", "mid", "ent"], n)
+    t = rng.integers(0, 2, n)
+    y = 0.7 * x + 3 * t + rng.normal(0, 30, n)
+    r = st.compare_adjustments(y, t, x_pre=x, strata=s, include_cupac=False)
+    report("compare_adjustments выбирает CUPED/Лин при сильной истории",
+           r["recommendation"].startswith(("cuped", "lin")), r["recommendation"])
+
+
+def test_segment_effects_null():
+    rng = np.random.default_rng(17)
+    sims, small = 300, 0
+    for _ in range(sims):
+        n = 4000
+        seg = rng.choice(list("ABCDEF"), n)
+        t = rng.integers(0, 2, n)
+        y = rng.normal(0, 1, n)
+        small += st.segment_effects(y, t, seg)["p_heterogeneity"] < 0.05
+    r = small / sims
+    report("Тест неоднородности: ложные срабатывания ≈5%", r < 0.08, f"{r:.3f}")
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in list(globals().items()) if k.startswith("test_")]
+    failed = 0
+    for f in fns:
+        try:
+            f()
+        except AssertionError:
+            failed += 1
+    w = max(len(n) for n, _, _ in RESULTS)
+    for name, ok, detail in RESULTS:
+        print(f"{'OK ' if ok else 'FAIL'} {name:<{w}}  {detail}")
+    print(f"\n{len(RESULTS) - failed}/{len(RESULTS)} проверок пройдено")
+    sys.exit(1 if failed else 0)
