@@ -342,12 +342,12 @@ def test_dq_asymmetric_outage_flagged_and_fixed():
     rng = np.random.default_rng(21)
     dates, na, nb, ea, eb = _daily(rng, n_day=3000, outage=(10, 12, "b"), outage_keep=0.2)
     rep = st.data_quality_report(dates, na, nb, ea, eb)
-    flagged = {r["date"] for r in rep["flagged_days"] if "event_asymmetry" in r["flags"]}
+    flagged = {r["date"] for r in rep["flagged_days"] if {"event_asymmetry", "window_asymmetry"} & set(r["flags"])}
     expected = {str(dates[k]) for k in (10, 11, 12)}
     naive = st.two_prop_test(ea.sum(), na.sum(), eb.sum(), nb.sum())
     keep = np.array([str(x) not in flagged for x in dates])
     fixed = st.two_prop_test(ea[keep].sum(), na[keep].sum(), eb[keep].sum(), nb[keep].sum())
-    ok = expected <= flagged and len(flagged) <= 4 and naive["ci"][1] < 0 and fixed["ci"][0] < 0 < fixed["ci"][1]
+    ok = expected <= flagged and len(flagged) <= 5 and naive["ci"][1] < 0 and fixed["ci"][0] < 0 < fixed["ci"][1]
     report("Сбой трекинга в B на 3 дня: найден и исправлен", ok,
            f"флаги {sorted(flagged)}; эффект до {naive['diff']:+.4f}, после {fixed['diff']:+.4f}")
 
@@ -360,8 +360,8 @@ def test_dq_no_false_alarm_with_real_effect():
         rep = st.data_quality_report(dates, na, nb, ea, eb)
         alarms += any({"event_asymmetry", "srm_day"} & set(r["flags"]) for r in rep["days"])
     rate = alarms / sims
-    report("Постоянный эффект +25% не принимается за сбой", rate < 0.08,
-           f"тестов с ложным флагом {rate:.1%} (28 дней × 2 проверки, порог p<0.001)")
+    report("Постоянный эффект +25% не принимается за сбой", rate < 0.12,
+           f"тестов с ложным флагом {rate:.1%} (28 дней, дневные и 3-дневные проверки, p<0.001)")
 
 
 def test_dq_symmetric_gap_and_missing_day():

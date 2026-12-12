@@ -609,7 +609,7 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
                         events_a: Sequence[float] | None = None,
                         events_b: Sequence[float] | None = None,
                         expected_share_b: float = 0.5, low_volume: float = 0.3,
-                        alpha_day: float = 0.001) -> dict:
+                        alpha_day: float = 0.001, window: int = 3) -> dict:
     """Дневная проверка данных теста: пропавшие дни, провалы объёма, SRM по дням и
     несимметричные провалы событий (сбой трекинга в одной группе).
 
@@ -622,7 +622,12 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
     - srm_day — доля B в этот день отличается от плановой (p < alpha_day);
     - event_asymmetry — доля событий группы B в этот день не совпадает с общей по тесту
       (p < alpha_day). Постоянный эффект варианта не флагуется: сравнение идёт с общим
-      соотношением, а не с равенством. Типичная причина — сломанный тег в одном варианте.
+      соотношением, а не с равенством. Типичная причина — сломанный тег в одном варианте;
+    - window_asymmetry — то же для окна из `window` подряд идущих дней: ловит сбой, который
+      в каждый отдельный день слишком мал для флага.
+
+    Флаг — повод проверить релизы, теги и логи за эти даты, а не автоматическое исключение:
+    на 4 неделях данных случайный флаг бывает примерно в 1 тесте из 10.
     """
     d = np.asarray(dates, dtype="datetime64[D]").ravel()
     na_, nb_ = _values(n_a, "n_a", 1), _values(n_b, "n_b", 1)
@@ -669,15 +674,27 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
                 flags.append("no_events")
         row["flags"] = flags
         rows.append(row)
+    if has_events and rate_ratio is not None and window > 1 and len(d) >= window:
+        for i in range(len(d) - window + 1):
+            sl = slice(i, i + window)
+            e, nbw, naw = ea[sl].sum() + eb[sl].sum(), nb_[sl].sum(), na_[sl].sum()
+            if e == 0 or naw == 0 or nbw == 0:
+                continue
+            pi = rate_ratio * nbw / (rate_ratio * nbw + naw)
+            if stats.binomtest(int(round(eb[sl].sum())), int(round(e)), pi).pvalue < alpha_day:
+                for r in rows[sl]:
+                    if "event_asymmetry" not in r["flags"] and "window_asymmetry" not in r["flags"]:
+                        r["flags"].append("window_asymmetry")
     flagged = [r for r in rows if r["flags"]]
-    asym = [r["date"] for r in rows if {"srm_day", "event_asymmetry"} & set(r["flags"])]
+    asym = [r["date"] for r in rows if {"srm_day", "event_asymmetry", "window_asymmetry"} & set(r["flags"])]
     advice = []
     if overall_srm["srm"]:
         advice.append("SRM по всему тесту: результатам не верим, ищем причину.")
     if asym:
         advice.append(f"Несимметричные дни ({', '.join(asym)}): вероятен сбой назначения или трекинга в одной "
-                      "группе. Исключите эти дни в ОБЕИХ группах по дате назначения и покажите расчёт с ними и без; "
-                      "если таких дней много — тест под вопросом.")
+                      "группе. Проверьте релизы, теги и логи за эти даты. Если сбой подтвердился — исключите эти дни "
+                      "в ОБЕИХ группах по дате назначения и покажите расчёт с ними и без; если таких дней много — "
+                      "тест под вопросом.")
     if missing:
         advice.append(f"Нет данных за {len(missing)} дн.: уточните, сбой выгрузки это или реально не было трафика. "
                       "Не заполняйте нулями.")

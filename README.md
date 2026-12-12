@@ -39,7 +39,7 @@
 
 ## Проверка формул
 
-`python tests/test_stats_tools.py` — проверки: сверка со `scipy` и `statsmodels` (Welch, z-тест, выборка, поправки, регрессия Лина с HC2, ANCOVA), опубликованные границы O'Brien–Fleming, и симуляции (покрытие интервалов дельта-метода и CUPAC в A/A, мощность расчёта выборки для отношений, ошибка I рода mSPRT при 30 подглядываниях против ~29% у наивного подглядывания, общий α групповых дизайнов). Тесты запускаются в GitHub Actions на каждый push.
+`python tests/test_stats_tools.py` — проверки: сверка со `scipy` и `statsmodels` (Welch, z-тест, выборка, поправки, регрессия Лина с HC2, ANCOVA), опубликованные границы O'Brien–Fleming, и симуляции (покрытие интервалов дельта-метода и CUPAC в A/A, мощность расчёта выборки для отношений, ошибка I рода mSPRT при 30 подглядываниях против ~29% у наивного подглядывания, общий α групповых дизайнов) и стресс-сценарии на грязных данных: сбой трекинга в одной группе на 3 дня, общий провал трафика и пропавший день, одна огромная сделка, 40% пользователей без истории для CUPED, лаг MQL, перекос расходов при сплите после клика, редкие конверсии в mSPRT, холдаут 10%, плохие входные данные. Тесты запускаются в GitHub Actions на каждый push.
 
 ## Структура
 
@@ -47,7 +47,7 @@
 skills/ab-test-marketing/
   SKILL.md                     # инструкции (общие для Claude и Codex)
   agents/openai.yaml           # метаданные для Codex
-  references/                  # stats, interpretation, marketing-experiments, data-checks
+  references/                  # stats, interpretation, marketing-experiments, data-checks, pipeline
   scripts/stats_tools.py       # все расчёты
   templates/                   # бриф, карточка гипотезы, дизайн, отчёт
 tests/test_stats_tools.py
