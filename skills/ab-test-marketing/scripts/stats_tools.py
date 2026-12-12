@@ -78,32 +78,38 @@ def wilson_ci(k: int, n: int, conf: float = 0.95) -> tuple[float, float]:
 
 
 def two_prop_test(x_a: int, n_a: int, x_b: int, n_b: int, conf: float = 0.95) -> dict:
-    """Сравнение двух долей: B против A (A — контроль).
+    """Сравнение бинарных исходов независимых единиц: B против A.
 
-    Абсолютная разница с интервалом Уолда (без пулинга), относительный эффект с интервалом
-    (дельта-метод на логарифме отношения долей), двусторонний p (z-тест с пулингом).
-    Только если одна строка = один пользователь и исход 0/1. Иначе — ratio_delta_test.
+    Интервал разницы — Ньюкомба на основе Уилсона. Двусторонний p — z-тест
+    с пулингом или тест Фишера при ожидаемой частоте < 5.
     """
+    if n_a <= 0 or n_b <= 0 or not (0 <= x_a <= n_a and 0 <= x_b <= n_b):
+        raise ValueError("Нужны положительные размеры групп и числа успехов от 0 до n.")
     p_a, p_b = x_a / n_a, x_b / n_b
     diff = p_b - p_a
-    z_crit = _z(conf)
     se_diff = math.sqrt(p_a * (1 - p_a) / n_a + p_b * (1 - p_b) / n_b)
     p_pool = (x_a + x_b) / (n_a + n_b)
     se_pool = math.sqrt(p_pool * (1 - p_pool) * (1 / n_a + 1 / n_b))
     z = diff / se_pool if se_pool > 0 else float("nan")
-    p_value = 2 * stats.norm.sf(abs(z))
-    rel, rel_ci = float("nan"), (float("nan"), float("nan"))
-    if x_a > 0 and x_b > 0:
-        rel = p_b / p_a - 1
+    expected_min = min(n_a, n_b) * min(p_pool, 1 - p_pool)
+    method = "fisher_exact" if expected_min < 5 else "pooled_z"
+    if method == "fisher_exact":
+        p_value = stats.fisher_exact([[x_a, n_a - x_a], [x_b, n_b - x_b]]).pvalue
+    else:
+        p_value = 2 * stats.norm.sf(abs(z))
+    lo_a, hi_a = wilson_ci(x_a, n_a, conf)
+    lo_b, hi_b = wilson_ci(x_b, n_b, conf)
+    relative_lift = p_b / p_a - 1 if x_a > 0 else float("nan")
+    relative_ci = (float("nan"), float("nan"))
+    if method == "pooled_z" and 0 < p_a < 1 and 0 < p_b < 1:
         se_log = math.sqrt((1 - p_a) / x_a + (1 - p_b) / x_b)
-        lr = math.log(p_b / p_a)
-        rel_ci = _rel_ci(lr, se_log, z_crit)
+        relative_ci = _rel_ci(math.log(p_b / p_a), se_log, _z(conf))
     return {
         "p_a": p_a, "p_b": p_b, "diff": diff,
-        "ci": (float(diff - z_crit * se_diff), float(diff + z_crit * se_diff)),
-        "se": se_diff,
-        "relative_lift": rel, "relative_ci": rel_ci,
-        "z": float(z), "p_value": float(p_value),
+        "ci": (diff - math.hypot(p_b - lo_b, hi_a - p_a),
+               diff + math.hypot(hi_b - p_b, p_a - lo_a)),
+        "se": se_diff, "relative_lift": relative_lift, "relative_ci": relative_ci,
+        "z": float(z), "p_value": float(p_value), "p_value_method": method,
     }
 
 
@@ -224,14 +230,23 @@ def bootstrap_test(a: Sequence[float], b: Sequence[float],
 # 3. Метрики-отношения: ROAS, CPA, средний чек, CTR, конверсия сессий
 # ======================================================================
 
+def _ratio_inputs(num: np.ndarray, den: np.ndarray) -> None:
+    if num.ndim != 1 or den.ndim != 1 or len(num) != len(den) or len(num) < 2:
+        raise ValueError("Нужны парные одномерные ряды минимум из двух независимых единиц.")
+    if not np.isfinite(num).all() or not np.isfinite(den).all():
+        raise ValueError("Проверьте пропуски и бесконечные значения числителя и знаменателя.")
+    if (den < 0).any() or den.sum() <= 0:
+        raise ValueError("Знаменатели по единицам должны быть неотрицательными, сумма — положительной.")
+
+
 def _ratio_var(num: np.ndarray, den: np.ndarray) -> tuple[float, float]:
     """R = sum(num)/sum(den) и дисперсия R по дельта-методу (единицы независимы)."""
-    n = len(num)
-    mn, md = num.mean(), den.mean()
-    r = mn / md
-    cov = np.cov(num, den, ddof=1)
-    var = (cov[0, 0] / md**2 - 2 * mn * cov[0, 1] / md**3 + mn**2 * cov[1, 1] / md**4) / n
-    return float(r), float(var)
+    _ratio_inputs(num, den)
+    mean_den = den.mean()
+    ratio = num.mean() / mean_den
+    residual = num - ratio * den
+    variance = residual.var(ddof=1) / (len(num) * mean_den**2)
+    return float(ratio), float(variance)
 
 
 def ratio_delta_test(num_a: Sequence[float], den_a: Sequence[float],
@@ -252,16 +267,18 @@ def ratio_delta_test(num_a: Sequence[float], den_a: Sequence[float],
     diff = rb - ra
     se = math.sqrt(va + vb)
     z = _z(conf)
-    zstat = diff / se
+    zstat = diff / se if se > 0 else float("nan")
     p = 2 * stats.norm.sf(abs(zstat))
+    ci = (diff - z * se, diff + z * se) if se > 0 else (float("nan"), float("nan"))
     rel, rel_ci = float("nan"), (float("nan"), float("nan"))
     if ra > 0 and rb > 0:
         rel = rb / ra - 1
         se_log = math.sqrt(va / ra**2 + vb / rb**2)
         lr = math.log(rb / ra)
-        rel_ci = _rel_ci(lr, se_log, z)
+        if se > 0:
+            rel_ci = _rel_ci(lr, se_log, z)
     return {"ratio_a": ra, "ratio_b": rb, "diff": diff,
-            "ci": (diff - z * se, diff + z * se), "se": se,
+            "ci": ci, "se": se,
             "relative_lift": rel, "relative_ci": rel_ci,
             "z": float(zstat), "p_value": float(p),
             "n_a": len(na_), "n_b": len(nb_)}
@@ -270,54 +287,81 @@ def ratio_delta_test(num_a: Sequence[float], den_a: Sequence[float],
 def bootstrap_ratio_test(num_a: Sequence[float], den_a: Sequence[float],
                          num_b: Sequence[float], den_b: Sequence[float],
                          n_boot: int = 10_000, conf: float = 0.95, seed: int = 0) -> dict:
-    """То же, что ratio_delta_test, но бутстрепом по единицам (пары num/den не разрываем).
-
-    Используйте как проверку дельта-метода при сильных выбросах (крупные B2B-сделки)
-    или малом числе единиц (< ~200 на группу).
-    """
+    """Бутстреп отношения сумм с пересчётом пар числителя и знаменателя."""
     na_, da = _arr(num_a), _arr(den_a)
     nb_, db = _arr(num_b), _arr(den_b)
+    _ratio_inputs(na_, da)
+    _ratio_inputs(nb_, db)
+    if n_boot < 2:
+        raise ValueError("Нужны хотя бы две бутстреп-реплики.")
     rng = np.random.default_rng(seed)
-    ia = rng.integers(0, len(na_), (n_boot, len(na_)))
-    ib = rng.integers(0, len(nb_), (n_boot, len(nb_)))
-    ra = na_[ia].sum(axis=1) / da[ia].sum(axis=1)
-    rb = nb_[ib].sum(axis=1) / db[ib].sum(axis=1)
-    d = rb - ra
-    q = [(1 - conf) / 2, 1 - (1 - conf) / 2]
-    lo, hi = np.quantile(d, q)
-    rel = rb / ra - 1
-    p = min(1.0, 2 * min((d <= 0).mean(), (d >= 0).mean()))
     r_a, r_b = na_.sum() / da.sum(), nb_.sum() / db.sum()
-    return {"ratio_a": float(r_a), "ratio_b": float(r_b), "diff": float(r_b - r_a),
-            "ci": (float(lo), float(hi)), "se": float(d.std(ddof=1)),
-            "relative_lift": float(r_b / r_a - 1),
-            "relative_ci": tuple(float(v) for v in np.quantile(rel, q)),
-            "p_value": float(p)}
+    nan = float("nan")
+    result = {"ratio_a": float(r_a), "ratio_b": float(r_b), "diff": float(r_b - r_a),
+              "ci": (nan, nan), "se": nan, "p_value": nan,
+              "relative_lift": float(r_b / r_a - 1) if r_a > 0 else nan,
+              "relative_ci": (nan, nan), "undefined_draws": 0}
+
+    # Limit the number of indices held in memory for large landing-page samples.
+    batch_size = max(1, min(n_boot, 250_000 // max(len(na_), len(nb_))))
+    a_draws = np.full(n_boot, nan)
+    b_draws = np.full(n_boot, nan)
+    for start in range(0, n_boot, batch_size):
+        end = min(start + batch_size, n_boot)
+        for num, den, draws in ((na_, da, a_draws), (nb_, db, b_draws)):
+            indices = rng.integers(0, len(num), (end - start, len(num)))
+            sampled_den = den[indices].sum(axis=1)
+            np.divide(num[indices].sum(axis=1), sampled_den, out=draws[start:end],
+                      where=sampled_den > 0)
+
+    valid = np.isfinite(a_draws) & np.isfinite(b_draws)
+    result["undefined_draws"] = int((~valid).sum())
+    if result["undefined_draws"]:
+        return result
+    diffs = b_draws - a_draws
+    if np.ptp(diffs) == 0:
+        return result
+    quantiles = [(1 - conf) / 2, 1 - (1 - conf) / 2]
+    result["ci"] = tuple(float(v) for v in np.quantile(diffs, quantiles))
+    result["se"] = float(diffs.std(ddof=1))
+    extreme_draws = (np.abs(diffs - result["diff"]) >= abs(result["diff"])).sum()
+    result["p_value"] = float((1 + extreme_draws) / (n_boot + 1))
+    if r_a > 0 and np.all(a_draws > 0):
+        result["relative_ci"] = tuple(float(v) for v in np.quantile(b_draws / a_draws - 1, quantiles))
+    return result
 
 
 def cpa_test(spend_a: float, conv_a: int, spend_b: float, conv_b: int,
              conf: float = 0.95) -> dict:
-    """CPA / CPL по агрегатам (бюджет и число конверсий на ячейку), например сплит-тест в Meta.
+    """Модельный CPA / CPL: фиксированные положительные расходы, независимые пуассоновские счётчики.
 
-    Затраты считаются фиксированными, конверсии — пуассоновскими. Интервал для отношения
-    CPA_b / CPA_a по логарифму. Это нижняя граница неопределённости: реальная дисперсия
-    обычно больше (переразброс по дням и аукционам). Если есть данные по дням или
-    пользователям — сверяйтесь с ratio_delta_test / bootstrap_ratio_test.
+    Интервал условный на расходах. При нуле конверсий CPA этой группы не определён.
+    Логарифмическое приближение подавляется при менее чем 10 конверсиях в любой группе.
     """
-    cpa_a, cpa_b = spend_a / conv_a, spend_b / conv_b
+    if not all(math.isfinite(spend) and spend >= 0 for spend in (spend_a, spend_b)):
+        raise ValueError("Расходы должны быть конечными и неотрицательными.")
+    if not all(math.isfinite(count) and count >= 0 and count == int(count) for count in (conv_a, conv_b)):
+        raise ValueError("Нужны целые неотрицательные числа конверсий.")
+    nan = float("nan")
+    cpa_a = spend_a / conv_a if conv_a else nan
+    cpa_b = spend_b / conv_b if conv_b else nan
+    relative_change = cpa_b / cpa_a - 1 if cpa_a > 0 else nan
+    if min(spend_a, spend_b) <= 0 or min(conv_a, conv_b) < 10:
+        return {"cpa_a": cpa_a, "cpa_b": cpa_b, "relative_change": relative_change,
+                "relative_ci": (nan, nan), "p_value": nan,
+                "note": "Условный лог-интервал требует положительных расходов и хотя бы 10 конверсий в каждой группе."}
     lr = math.log(cpa_b / cpa_a)
     se = math.sqrt(1 / conv_a + 1 / conv_b)
-    z = _z(conf)
     p = 2 * stats.norm.sf(abs(lr / se))
-    return {"cpa_a": cpa_a, "cpa_b": cpa_b, "relative_change": cpa_b / cpa_a - 1,
-            "relative_ci": _rel_ci(lr, se, z),
-            "p_value": float(p),
-            "note": "Пуассоновское приближение: без учёта переразброса интервал занижен."}
+    return {"cpa_a": cpa_a, "cpa_b": cpa_b, "relative_change": relative_change,
+            "relative_ci": _rel_ci(lr, se, _z(conf)), "p_value": float(p),
+            "note": "Условное пуассоновское приближение при фиксированных расходах и независимых счётчиках."}
 
 
 # ======================================================================
 # 4. Выборка, MDE, срок
 # ======================================================================
+
 
 def _z_alpha(alpha: float, two_sided: bool) -> float:
     return float(stats.norm.ppf(1 - alpha / 2) if two_sided else stats.norm.ppf(1 - alpha))
@@ -375,6 +419,8 @@ def sample_size_ratio(num: Sequence[float], den: Sequence[float], mde_rel: float
     r, var_r = _ratio_var(num, den)
     unit_var = var_r * len(num)  # дисперсия «на одну единицу» после линеаризации
     z = _z_alpha(alpha, two_sided) + stats.norm.ppf(power)
+    if not math.isfinite(mde_rel) or mde_rel == 0 or r == 0 or unit_var <= 0:
+        raise ValueError("Для относительного MDE нужны ненулевой baseline, заданный эффект и положительная историческая дисперсия.")
     n = math.ceil(2 * z**2 * unit_var * (1 - variance_reduction) / (mde_rel * r) ** 2)
     return {"ratio": r, "unit_sd_linearized": math.sqrt(unit_var), "n_per_group": n}
 
