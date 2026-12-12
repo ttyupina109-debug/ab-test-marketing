@@ -34,6 +34,9 @@ __all__ = [
     # выборка и MDE
     "sample_size_two_props", "mde_two_props", "sample_size_means", "mde_means",
     "sample_size_ratio", "design_effect", "duration_weeks",
+    # не хуже
+    "sample_size_noninferiority_props", "sample_size_noninferiority_means",
+    "noninferiority_test", "noninferiority_two_props",
     # экономика
     "break_even_lift",
     # проверки
@@ -565,6 +568,94 @@ def duration_weeks(n_per_group: int, units_per_week: float, groups: int = 2,
 
 
 # ======================================================================
+# 4a. Тест «не хуже» (non-inferiority): безопасная раскатка
+# ======================================================================
+
+def sample_size_noninferiority_props(p_a: float, margin: float, ratio: float = 1.0,
+                                     alpha: float = 0.05, power: float = 0.8,
+                                     expected_diff: float = 0.0, relative: bool = True) -> dict:
+    """Выборка для проверки «вариант не хуже контроля больше чем на margin» (доли).
+
+    margin — допустимое падение: при relative=True доля от p_a (0.15 = «не просядет больше
+    чем на 15%»), иначе в абсолютных долях. alpha — односторонний (0.05 соответствует
+    90% двустороннему интервалу; строже — 0.025). expected_diff — ожидаемая истинная разница
+    (0 = «работает так же»; если ждёте небольшое падение, укажите его со знаком минус —
+    выборка вырастет). ratio = n_b / n_a (вариант 10% → ratio = 1/9).
+    """
+    if not (0 < p_a < 1 and margin > 0 and ratio > 0):
+        raise ValueError("Нужны 0 < p_a < 1, margin > 0 и ratio > 0.")
+    delta = margin * p_a if relative else margin
+    p_b = p_a + expected_diff
+    if not 0 < p_b < 1 or delta + expected_diff <= 0:
+        raise ValueError("Ожидаемая разница должна быть меньше допустимого падения по модулю.")
+    z = stats.norm.ppf(1 - alpha) + stats.norm.ppf(power)
+    n_a = math.ceil(z**2 * (p_a * (1 - p_a) + p_b * (1 - p_b) / ratio) / (delta + expected_diff) ** 2)
+    n_b = math.ceil(ratio * n_a)
+    return {"n_a": n_a, "n_b": n_b, "total": n_a + n_b, "margin_abs": delta,
+            "threshold": p_a - delta}
+
+
+def sample_size_noninferiority_means(sd: float, margin_abs: float, ratio: float = 1.0,
+                                     alpha: float = 0.05, power: float = 0.8,
+                                     expected_diff: float = 0.0) -> dict:
+    """То же для средних (выручка на посетителя и т. п.): margin_abs — допустимое падение в единицах."""
+    if not (sd > 0 and margin_abs > 0 and ratio > 0 and margin_abs + expected_diff > 0):
+        raise ValueError("Нужны sd > 0, margin_abs > 0, ratio > 0 и ожидаемая разница > −margin.")
+    z = stats.norm.ppf(1 - alpha) + stats.norm.ppf(power)
+    n_a = math.ceil(z**2 * sd**2 * (1 + 1 / ratio) / (margin_abs + expected_diff) ** 2)
+    n_b = math.ceil(ratio * n_a)
+    return {"n_a": n_a, "n_b": n_b, "total": n_a + n_b}
+
+
+def noninferiority_test(diff: float, se: float, margin_abs: float, alpha: float = 0.05,
+                        higher_is_better: bool = True) -> dict:
+    """Проверка «не хуже» по любой оценке эффекта B − A и её стандартной ошибке
+    (из two_prop_test, welch_test, ratio_delta_test, cuped_test).
+
+    Вывод «не хуже», если граница одностороннего (1 − alpha) интервала не заходит за допустимое
+    ухудшение: при higher_is_better нижняя граница > −margin_abs; для «дешевле — лучше»
+    (CPA, CPL) верхняя граница < +margin_abs. Одновременно видно, не стал ли вариант
+    значимо хуже (интервал целиком за нулём в плохую сторону).
+    """
+    if not (math.isfinite(diff) and se > 0 and margin_abs > 0):
+        raise ValueError("Нужны конечная оценка, se > 0 и margin_abs > 0.")
+    z = stats.norm.ppf(1 - alpha)
+    lo, hi = diff - z * se, diff + z * se
+    if higher_is_better:
+        stat = (diff + margin_abs) / se
+        ok, worse = lo > -margin_abs, hi < 0
+    else:
+        stat = (margin_abs - diff) / se
+        ok, worse = hi < margin_abs, lo > 0
+    p = float(stats.norm.sf(stat))
+    if ok and not worse:
+        verdict = "не хуже: ухудшение больше порога исключено"
+    elif ok and worse:
+        verdict = "не хуже порога, но значимо хуже контроля: ухудшение есть, хотя и меньше допустимого"
+    elif worse:
+        verdict = "значимо хуже контроля, и ухудшение больше порога не исключено"
+    else:
+        verdict = "данных мало: ухудшение больше порога не исключено"
+    return {"diff": diff, "ci_one_sided": (lo, hi), "margin_abs": margin_abs,
+            "noninferior": bool(ok), "significantly_worse": bool(worse), "p_value": p,
+            "verdict": verdict}
+
+
+def noninferiority_two_props(x_a: int, n_a: int, x_b: int, n_b: int, margin: float,
+                             relative: bool = True, alpha: float = 0.05) -> dict:
+    """«Не хуже» для конверсии: margin относительно p_a контроля (relative=True) или в долях.
+
+    Порог считается от фактической конверсии контроля; если его задали в дизайне как
+    фиксированное число (например, 6.8%), передайте relative=False и margin = p_a_план − 6.8%.
+    """
+    r = two_prop_test(x_a, n_a, x_b, n_b)
+    delta = margin * r["p_a"] if relative else margin
+    out = noninferiority_test(r["diff"], r["se"], delta, alpha, True)
+    out.update({"p_a": r["p_a"], "p_b": r["p_b"], "threshold": r["p_a"] - delta})
+    return out
+
+
+# ======================================================================
 # 5. Экономика
 # ======================================================================
 
@@ -622,7 +713,7 @@ def cluster_level_test(cluster_values_a: Sequence[float], cluster_values_b: Sequ
 def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[float],
                         events_a: Sequence[float] | None = None,
                         events_b: Sequence[float] | None = None,
-                        expected_share_b: float = 0.5, low_volume: float = 0.3,
+                        expected_share_b: float | Sequence[float] = 0.5, low_volume: float = 0.3,
                         alpha_day: float = 0.001, window: int = 3, *,
                         expected_start=None, expected_end=None) -> dict:
     """Дневная проверка данных теста: пропавшие дни, провалы объёма, SRM по дням и
@@ -630,6 +721,8 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
 
     Вход — дневные агрегаты: дата, назначено в A и B, (необязательно) события в A и B
     (заявки, покупки) по дате события или назначения — одинаково для обеих групп.
+    expected_share_b — плановая доля варианта: число или по значению на день (постепенная
+    раскатка 10% → 20% → 50%), чтобы расширение трафика не принималось за сбой.
 
     Флаги дня:
     - missing_day — даты нет в ожидаемом календаре, включая границы expected_start / expected_end;
@@ -648,7 +741,7 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
     d = np.asarray(dates, dtype="datetime64[D]")
     if d.ndim != 1 or not len(d) or np.isnat(d).any():
         raise ValueError("Нужен непустой ряд дневных дат без пропусков.")
-    if not (0 < expected_share_b < 1 and 0 < alpha_day < 1 and 0 < low_volume <= 1
+    if not (0 < alpha_day < 1 and 0 < low_volume <= 1
             and isinstance(window, (int, np.integer)) and window > 0):
         raise ValueError("Проверьте плановую долю, пороги и длину окна в днях.")
 
@@ -668,6 +761,10 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
         raise ValueError("Даты повторяются: агрегируйте до одной строки на день.")
     order = np.argsort(d)
     d, na_, nb_ = d[order], na_[order], nb_[order]
+    share = np.broadcast_to(np.asarray(expected_share_b, dtype=float), d.shape).copy()
+    if share.shape != d.shape or ((share <= 0) | (share >= 1)).any():
+        raise ValueError("expected_share_b: одно число или по доле на день, строго между 0 и 1.")
+    share = share[order] if np.ndim(expected_share_b) else share
     if (events_a is None) != (events_b is None):
         raise ValueError("Передайте оба ряда событий или опустите оба.")
     has_events = events_a is not None
@@ -686,7 +783,8 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
     med = float(np.median(known_tot)) if len(known_tot) else 0.0
     overall_srm = {"srm": None, "p_value": None, "chi2": None}
     if not missing and complete_assign.all() and known_tot.sum() > 0:
-        overall_srm = srm_check([na_.sum(), nb_.sum()], [1 - expected_share_b, expected_share_b])
+        exp_b = float((share * tot).sum() / tot.sum())
+        overall_srm = srm_check([na_.sum(), nb_.sum()], [1 - exp_b, exp_b])
     rate_ratio = None
     if has_events:
         complete_events = complete_assign & np.isfinite(ea) & np.isfinite(eb) & (na_ > 0) & (nb_ > 0)
@@ -702,7 +800,7 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
             flags.append("low_volume")
         p_srm = float("nan")
         if tot[i] > 0:
-            p_srm = float(stats.binomtest(int(round(nb_[i])), int(round(tot[i])), expected_share_b).pvalue)
+            p_srm = float(stats.binomtest(int(round(nb_[i])), int(round(tot[i])), share[i]).pvalue)
             if p_srm < alpha_day:
                 flags.append("srm_day")
         row = {"date": str(d[i]), "n_a": float(na_[i]), "n_b": float(nb_[i]), "p_srm": p_srm}
