@@ -411,10 +411,9 @@ def post_click_cpa(spend_a: float, n_a: int, x_a: int, spend_b: float, n_b: int,
                    cpc_tolerance: float = 0.03, conf: float = 0.95) -> dict:
     """CPA при сплите платного трафика ПОСЛЕ клика (посадочная A или B).
 
-    Клик оплачен до назначения варианта, поэтому расход на назначенного пользователя (CPC)
-    в группах должен совпадать с точностью до шума. Тогда разница CPA целиком определяется
-    конверсией: CPA_b / CPA_a = CR_a / CR_b, и интервал CPA берётся из интервала конверсии.
-    CPA считается через общий CPC обеих групп — так шум и перекос расходов не попадают в эффект.
+    Расчёт оценивает стандартизированный CPA при одинаковом расходе на единицу
+    в A и B: CPA_b / CPA_a = CR_a / CR_b. Интервал отражает неопределённость CR
+    при этом предположении. Наблюдаемый CPA возвращается отдельно.
 
     Если CPC групп различается больше cpc_tolerance, это сигнал: вариант назначался неслучайно
     по кампаниям или ключам, либо расходы приписаны вариантам по атрибуции. Сначала разобраться.
@@ -441,10 +440,12 @@ def post_click_cpa(spend_a: float, n_a: int, x_a: int, spend_b: float, n_b: int,
     lo, hi = conv["relative_ci"]
     if math.isfinite(lo) and math.isfinite(hi) and lo > -1:
         out["cpa_relative_ci"] = (1 / (1 + hi) - 1, 1 / (1 + lo) - 1)
+    out["cpa_model"] = "equal_cost_per_assigned_unit"
+    out["cost_gap_status"] = "review_attribution_and_balance" if out["cpc_flag"] else "within_diagnostic_tolerance"
     if out["cpc_flag"]:
-        out["warning"] = (f"Расход на назначенного пользователя различается на {gap:+.1%}: при сплите после "
-                          "клика так быть не должно. Проверьте назначение по кампаниям и ключам и способ "
-                          "приписывания расходов, прежде чем сравнивать CPA.")
+        out["warning"] = (f"Расход на назначенную единицу различается на {gap:+.1%}: проверьте "
+                          "случайный дисбаланс, кампании, повторные клики и привязку расходов. "
+                          "Стандартизированный эффект остаётся условным сценарием.")
     return out
 
 
@@ -457,35 +458,48 @@ def _z_alpha(alpha: float, two_sided: bool) -> float:
     return float(stats.norm.ppf(1 - alpha / 2) if two_sided else stats.norm.ppf(1 - alpha))
 
 
+def _proportion_signal(p_a: float, p_b: float, ratio: float, z_alpha: float, z_power: float) -> float:
+    p_pool = (p_a + ratio * p_b) / (1 + ratio)
+    null_sd = math.sqrt(p_pool * (1 - p_pool) * (1 + 1 / ratio))
+    alternative_sd = math.sqrt(p_a * (1 - p_a) + p_b * (1 - p_b) / ratio)
+    return z_alpha * null_sd + z_power * alternative_sd
+
+
 def sample_size_two_props(p_a: float, p_b: float, alpha: float = 0.05, power: float = 0.8,
                           two_sided: bool = True, ratio: float = 1.0) -> int:
-    """Размер контрольной группы A, чтобы заметить переход p_a -> p_b.
-
-    ratio = n_b / n_a. По умолчанию 1:1 (тогда это размер каждой группы). Для неравного сплита
-    (например, холдаут 10%: контроль 10%, вариант 90% → ratio = 9) группа B = ceil(ratio · n_a).
-    Неравный сплит всегда требует больше суммарной выборки, чем 1:1.
-    """
-    if not (0 < p_a < 1 and 0 < p_b < 1 and p_a != p_b and ratio > 0):
-        raise ValueError("Нужны доли в (0, 1), p_a ≠ p_b и ratio > 0.")
-    k = ratio
-    z_a = _z_alpha(alpha, two_sided)
-    z_b = stats.norm.ppf(power)
-    p_bar = (p_a + k * p_b) / (1 + k)
-    num = (z_a * math.sqrt(p_bar * (1 - p_bar) * (1 + 1 / k))
-           + z_b * math.sqrt(p_a * (1 - p_a) + p_b * (1 - p_b) / k)) ** 2
-    return math.ceil(num / (p_b - p_a) ** 2)
+    """Размер группы A для перехода p_a → p_b. Размер B = ceil(ratio × n_A)."""
+    if not (0 < p_a < 1 and 0 < p_b < 1 and p_a != p_b and math.isfinite(ratio) and ratio > 0):
+        raise ValueError("Нужны доли в (0, 1), p_a ≠ p_b и конечный ratio > 0.")
+    if not (0 < alpha < .5 and .5 < power < 1):
+        raise ValueError("Нужно 0 < alpha < 0.5 и 0.5 < power < 1.")
+    signal = _proportion_signal(p_a, p_b, ratio, _z_alpha(alpha, two_sided), stats.norm.ppf(power))
+    return math.ceil((signal / abs(p_b - p_a)) ** 2)
 
 
 def mde_two_props(p_a: float, n_per_group: int, alpha: float = 0.05, power: float = 0.8,
-                  two_sided: bool = True, ratio: float = 1.0) -> float:
-    """Минимальный абсолютный рост доли, который тест заметит при данной выборке
-    (n_per_group — размер группы A; B = ratio · n_per_group)."""
-    def gap(d: float) -> float:
-        return sample_size_two_props(p_a, p_a + d, alpha, power, two_sided, ratio) - n_per_group
-    upper = 1 - p_a - 1e-9
-    if gap(upper) > 0:
+                  two_sided: bool = True, ratio: float = 1.0, direction: str = "increase") -> float:
+    """Модуль минимального изменения доли при n_A и n_B = ratio × n_A.
+
+    direction: increase или decrease. Если эффект данного направления недостижим, вернуть NaN.
+    """
+    if not (0 < p_a < 1 and n_per_group > 0 and math.isfinite(n_per_group)
+            and math.isfinite(ratio) and ratio > 0 and direction in {"increase", "decrease"}):
+        raise ValueError("Нужны baseline в (0, 1), конечные n_A и ratio > 0 и направление изменения.")
+    if not (0 < alpha < .5 and .5 < power < 1):
+        raise ValueError("Нужно 0 < alpha < 0.5 и 0.5 < power < 1.")
+    sign = 1 if direction == "increase" else -1
+    upper = (1 - p_a) if sign == 1 else p_a
+    z_alpha = _z_alpha(alpha, two_sided)
+    z_power = stats.norm.ppf(power)
+
+    def margin(effect: float) -> float:
+        p_b = p_a + sign * effect
+        signal = _proportion_signal(p_a, p_b, ratio, z_alpha, z_power)
+        return effect * math.sqrt(n_per_group) - signal
+
+    if margin(upper) <= 0:
         return float("nan")
-    return optimize.brentq(gap, 1e-6, upper)
+    return float(optimize.brentq(margin, 0, upper, xtol=1e-15))
 
 
 def sample_size_means(sd: float, mde_abs: float, alpha: float = 0.05, power: float = 0.8,
@@ -1178,8 +1192,10 @@ def msprt_sequence(diffs: Sequence[float], variances: Sequence[float], tau: floa
 
     n_per_arm — размер меньшей группы на каждой проверке. Проверки, где он меньше min_n,
     показываются, но не учитываются: на малых n оценка дисперсии шумная и гарантия mSPRT
-    (она выведена для известной дисперсии) нарушается. Пропуск ранних проверок гарантию
-    не портит. Дни без данных (сбой) пропускайте, а не подавайте нули.
+    (она выведена для корректно заданной модели накопленной информации) нарушается.
+    Минимальный n сам по себе не доказывает применимость данного процесса к подстановочным
+    дисперсиям конверсии, CPA или выручки. Пропуск повреждённых дней требует проверки
+    протокола и независимости пропуска от результата.
     """
     diffs, variances = list(diffs), list(variances)
     if len(diffs) != len(variances) or (n_per_arm is not None and len(n_per_arm) != len(diffs)):
