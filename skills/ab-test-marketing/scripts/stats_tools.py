@@ -39,7 +39,7 @@ __all__ = [
     # проверки
     "srm_check", "cluster_level_test",
     # качество данных
-    "data_quality_report", "mature_units", "balance_check", "winsorize",
+    "data_quality_report", "mature_units", "binary_missing_bounds", "balance_check", "winsorize",
     # уменьшение дисперсии
     "cuped", "cuped_test", "cupac_test", "lin_test", "post_stratification_test",
     "compare_adjustments",
