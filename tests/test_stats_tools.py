@@ -536,6 +536,46 @@ def test_unequal_split_vs_statsmodels():
            f"средние {n} vs statsmodels {ref:.1f}; доли: контроль {na}, вариант {nb}, мощность {pw:.2f}")
 
 
+def test_noninferiority_power_and_alpha():
+    rng = np.random.default_rng(31)
+    plan = st.sample_size_noninferiority_props(0.08, 0.15, ratio=1 / 9)
+    na, nb = plan["n_a"], plan["n_b"]
+    sims = 3000
+
+    def share_ok(p_b):
+        return np.mean([st.noninferiority_two_props(rng.binomial(na, 0.08), na, rng.binomial(nb, p_b), nb,
+                                                    plan["margin_abs"], relative=False)["noninferior"]
+                        for _ in range(sims)])
+    pw, a = share_ok(0.08), share_ok(0.068)
+    report("Не хуже (−15%, вариант 10%): мощность и ложный «зелёный свет»", 0.77 <= pw <= 0.85 and a <= 0.06,
+           f"вариант {nb}, контроль {na}; мощность {pw:.2f}, ложный вывод на границе {a:.3f}")
+
+
+def test_noninferiority_lower_is_better():
+    r = st.noninferiority_test(diff=0.5, se=0.4, margin_abs=2.0, higher_is_better=False)
+    r2 = st.noninferiority_test(diff=1.8, se=0.4, margin_abs=2.0, higher_is_better=False)
+    report("Не хуже для CPA (дешевле — лучше)", r["noninferior"] and not r2["noninferior"],
+           f"{r['verdict']} / {r2['verdict']}")
+
+
+def test_dq_ramp_shares():
+    import datetime as dt
+    rng = np.random.default_rng(32)
+    days = [dt.date(2026, 12, 1) + dt.timedelta(days=k) for k in range(21)]
+    share = [0.1] * 7 + [0.2] * 7 + [0.5] * 7
+    tot = rng.poisson(5000, 21)
+    nb = rng.binomial(tot, share)
+    na = tot - nb
+    ea, eb = rng.binomial(na, 0.08), rng.binomial(nb, 0.08)
+    ok_rep = st.data_quality_report(days, na, nb, ea, eb, expected_share_b=share)
+    bad_rep = st.data_quality_report(days, na, nb, ea, eb, expected_share_b=0.1)
+    ok = (not any("srm_day" in r["flags"] for r in ok_rep["days"]) and not ok_rep["overall_srm"]["srm"]
+          and sum("srm_day" in r["flags"] for r in bad_rep["days"]) >= 14)
+    report("Постепенная раскатка 10→20→50%: план по дням, без ложного SRM", ok,
+           f"с планом по дням флагов SRM {sum('srm_day' in r['flags'] for r in ok_rep['days'])}, "
+           f"с одной долей 10% — {sum('srm_day' in r['flags'] for r in bad_rep['days'])}")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in list(globals().items()) if k.startswith("test_")]
     failed = 0

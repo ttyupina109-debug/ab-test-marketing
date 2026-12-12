@@ -10,6 +10,7 @@
 | Метрики-отношения: ROAS, CPA, средний чек, CTR, конверсия сессий | `ratio_delta_test` (дельта-метод), `bootstrap_ratio_test`, `cpa_test`, `sample_size_ratio` |
 | Уменьшение дисперсии с подсказкой, какой метод подходит | `cuped_test`, `cupac_test`, `lin_test`, `post_stratification_test`, `compare_adjustments` |
 | Множественные сравнения | `adjust_pvalues` (Бонферрони, Холм, BH, BY), `segment_effects` (с тестом неоднородности) |
+| Постепенная раскатка | `sample_size_noninferiority_props`, `noninferiority_two_props`, `noninferiority_test` (тест «не хуже» с неравным сплитом), SRM по плановым долям этапов |
 | Последовательные тесты | `msprt_sequence` (always-valid p и интервалы), `gsd_boundaries`, `gsd_sample_inflation` |
 | Грязные данные | `data_quality_report` (пропавшие дни, провалы, несимметричные сбои трекинга), `mature_units` (лаг MQL и оплат), `balance_check`, `winsorize`, `post_click_cpa`; функции падают с понятной ошибкой на пропусках вместо тихих NaN |
 | Методология интерпретации | правила решений по интервалу, типовые ошибки, сверка с дашбордом, шаблоны сообщений |
