@@ -623,7 +623,8 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
                         events_a: Sequence[float] | None = None,
                         events_b: Sequence[float] | None = None,
                         expected_share_b: float = 0.5, low_volume: float = 0.3,
-                        alpha_day: float = 0.001, window: int = 3) -> dict:
+                        alpha_day: float = 0.001, window: int = 3, *,
+                        expected_start=None, expected_end=None) -> dict:
     """Дневная проверка данных теста: пропавшие дни, провалы объёма, SRM по дням и
     несимметричные провалы событий (сбой трекинга в одной группе).
 
@@ -631,7 +632,8 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
     (заявки, покупки) по дате события или назначения — одинаково для обеих групп.
 
     Флаги дня:
-    - missing_day — даты нет в данных (между первой и последней);
+    - missing_day — даты нет в ожидаемом календаре, включая границы expected_start / expected_end;
+    - assignment_unknown / events_unknown — NaN или None хотя бы по одной группе;
     - low_volume — объём меньше low_volume × медианы (праздник, остановка кампаний, сбой);
     - srm_day — доля B в этот день отличается от плановой (p < alpha_day);
     - event_asymmetry — доля событий группы B в этот день не совпадает с общей по тесту
@@ -643,31 +645,60 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
     Флаг — повод проверить релизы, теги и логи за эти даты, а не автоматическое исключение:
     на 4 неделях данных случайный флаг бывает примерно в 1 тесте из 10.
     """
-    d = np.asarray(dates, dtype="datetime64[D]").ravel()
-    na_, nb_ = _values(n_a, "n_a", 1), _values(n_b, "n_b", 1)
+    d = np.asarray(dates, dtype="datetime64[D]")
+    if d.ndim != 1 or not len(d) or np.isnat(d).any():
+        raise ValueError("Нужен непустой ряд дневных дат без пропусков.")
+    if not (0 < expected_share_b < 1 and 0 < alpha_day < 1 and 0 < low_volume <= 1
+            and isinstance(window, (int, np.integer)) and window > 0):
+        raise ValueError("Проверьте плановую долю, пороги и длину окна в днях.")
+
+    def daily_counts(values, name):
+        counts = np.asarray(values, dtype=float)
+        if counts.shape != d.shape:
+            raise ValueError(f"{name}: нужно по одному счётчику на дату.")
+        known = counts[~np.isnan(counts)]
+        if not np.isfinite(known).all() or (known < 0).any() or (known != np.floor(known)).any():
+            raise ValueError(f"{name}: нужны целые неотрицательные счётчики или NaN для пропусков.")
+        return counts
+
+    na_, nb_ = daily_counts(n_a, "n_a"), daily_counts(n_b, "n_b")
     if not (len(d) == len(na_) == len(nb_)):
         raise ValueError("dates, n_a, n_b должны быть одной длины.")
     if len(np.unique(d)) != len(d):
         raise ValueError("Даты повторяются: агрегируйте до одной строки на день.")
     order = np.argsort(d)
     d, na_, nb_ = d[order], na_[order], nb_[order]
-    has_events = events_a is not None and events_b is not None
+    if (events_a is None) != (events_b is None):
+        raise ValueError("Передайте оба ряда событий или опустите оба.")
+    has_events = events_a is not None
     if has_events:
-        ea = _values(events_a, "events_a", 1)[order]
-        eb = _values(events_b, "events_b", 1)[order]
-    full = np.arange(d[0], d[-1] + np.timedelta64(1, "D"), dtype="datetime64[D]")
+        ea = daily_counts(events_a, "events_a")[order]
+        eb = daily_counts(events_b, "events_b")[order]
+    start = d[0] if expected_start is None else np.datetime64(expected_start, "D")
+    end = d[-1] if expected_end is None else np.datetime64(expected_end, "D")
+    if np.isnat(start) or np.isnat(end) or not start <= d[0] <= d[-1] <= end:
+        raise ValueError("Ожидаемый диапазон должен включать наблюдаемые даты.")
+    full = np.arange(start, end + np.timedelta64(1, "D"), dtype="datetime64[D]")
     missing = sorted(set(full.tolist()) - set(d.tolist()))
     tot = na_ + nb_
-    med = float(np.median(tot))
-    overall_srm = srm_check([na_.sum(), nb_.sum()], [1 - expected_share_b, expected_share_b])
-    if has_events and ea.sum() > 0 and eb.sum() > 0:
-        rate_ratio = (eb.sum() / nb_.sum()) / (ea.sum() / na_.sum())
-    else:
-        rate_ratio = None
+    complete_assign = np.isfinite(tot)
+    known_tot = tot[complete_assign]
+    med = float(np.median(known_tot)) if len(known_tot) else 0.0
+    overall_srm = {"srm": None, "p_value": None, "chi2": None}
+    if not missing and complete_assign.all() and known_tot.sum() > 0:
+        overall_srm = srm_check([na_.sum(), nb_.sum()], [1 - expected_share_b, expected_share_b])
+    rate_ratio = None
+    if has_events:
+        complete_events = complete_assign & np.isfinite(ea) & np.isfinite(eb) & (na_ > 0) & (nb_ > 0)
+        if ea[complete_events].sum() > 0 and eb[complete_events].sum() > 0:
+            rate_ratio = (eb[complete_events].sum() / nb_[complete_events].sum()) / (
+                ea[complete_events].sum() / na_[complete_events].sum())
     rows = []
     for i in range(len(d)):
         flags = []
-        if tot[i] < low_volume * med:
+        if not complete_assign[i]:
+            flags.append("assignment_unknown")
+        elif tot[i] < low_volume * med:
             flags.append("low_volume")
         p_srm = float("nan")
         if tot[i] > 0:
@@ -678,19 +709,23 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
         if has_events:
             row.update({"events_a": float(ea[i]), "events_b": float(eb[i])})
             e = ea[i] + eb[i]
-            if rate_ratio is not None and e > 0 and na_[i] > 0 and nb_[i] > 0:
+            if not (np.isfinite(ea[i]) and np.isfinite(eb[i])):
+                flags.append("events_unknown")
+            elif complete_events[i] and rate_ratio is not None and e > 0:
                 pi = rate_ratio * nb_[i] / (rate_ratio * nb_[i] + na_[i])
                 p_ev = float(stats.binomtest(int(round(eb[i])), int(round(e)), pi).pvalue)
                 row["p_event_asymmetry"] = p_ev
                 if p_ev < alpha_day:
                     flags.append("event_asymmetry")
-            elif e == 0 and tot[i] >= low_volume * med:
+            elif e == 0 and tot[i] > 0 and tot[i] >= low_volume * med:
                 flags.append("no_events")
         row["flags"] = flags
         rows.append(row)
     if has_events and rate_ratio is not None and window > 1 and len(d) >= window:
         for i in range(len(d) - window + 1):
             sl = slice(i, i + window)
+            if d[i + window - 1] - d[i] != np.timedelta64(window - 1, "D") or not complete_events[sl].all():
+                continue
             e, nbw, naw = ea[sl].sum() + eb[sl].sum(), nb_[sl].sum(), na_[sl].sum()
             if e == 0 or naw == 0 or nbw == 0:
                 continue
@@ -706,36 +741,69 @@ def data_quality_report(dates: Sequence, n_a: Sequence[float], n_b: Sequence[flo
         advice.append("SRM по всему тесту: результатам не верим, ищем причину.")
     if asym:
         advice.append(f"Несимметричные дни ({', '.join(asym)}): вероятен сбой назначения или трекинга в одной "
-                      "группе. Проверьте релизы, теги и логи за эти даты. Если сбой подтвердился — исключите эти дни "
-                      "в ОБЕИХ группах по дате назначения и покажите расчёт с ними и без; если таких дней много — "
-                      "тест под вопросом.")
+                      "группе. Сверьте независимые логи. Сначала восстановите данные; если это невозможно, "
+                      "отдельная оценка по полным когортам допустима лишь при обосновании независимости "
+                      "исключения от назначенного варианта и результата.")
     if missing:
         advice.append(f"Нет данных за {len(missing)} дн.: уточните, сбой выгрузки это или реально не было трафика. "
                       "Не заполняйте нулями.")
     low = [r["date"] for r in rows if "low_volume" in r["flags"]]
     if low:
-        advice.append("Дни с провалом объёма в обеих группах сравнение не ломают, но меняют смесь трафика: "
-                      "отметьте их в отчёте (праздники, остановка кампаний).")
+        advice.append("Дни с низким объёмом: сверьте факт остановки с полнотой журнала назначения.")
+    unknown = [r["date"] for r in rows if {"assignment_unknown", "events_unknown"} & set(r["flags"])]
+    if unknown:
+        advice.append("Есть неизвестные счётчики по группам: запросите повторную загрузку и не заменяйте NaN нулём.")
+    if known_tot.sum() == 0:
+        advice.append("Нет подтверждённых назначений для SRM и оценки эффекта.")
     if not advice:
         advice.append("Дневных аномалий не найдено.")
     return {"days": rows, "flagged_days": flagged, "missing_days": [str(x) for x in missing],
-            "overall_srm": overall_srm, "rate_ratio_b_to_a": rate_ratio, "advice": advice}
+            "overall_srm": overall_srm, "rate_ratio_b_to_a": rate_ratio, "advice": advice,
+            "coverage_status": "incomplete" if missing or unknown else "complete",
+            "unknown_days": unknown}
 
 
 def mature_units(assign_dates: Sequence, data_cutoff, window_days: int,
                  treat: Sequence[int] | None = None) -> dict:
-    """Какие единицы «созрели»: окно наблюдения (например, 14 дней до MQL) закончилось
-    к дате выгрузки. Анализ результата с лагом — только по созревшим, одинаково в обеих группах.
-    """
-    a = np.asarray(assign_dates, dtype="datetime64[D]").ravel()
+    """Созревание когорт по дням. data_cutoff — последний полностью закрытый день источника."""
+    a = np.asarray(assign_dates, dtype="datetime64[D]")
     cutoff = np.datetime64(data_cutoff, "D")
-    mask = a + np.timedelta64(int(window_days), "D") <= cutoff
+    if a.ndim != 1 or not len(a) or np.isnat(a).any() or np.isnat(cutoff):
+        raise ValueError("Нужны валидные даты назначения и дата полного среза.")
+    if not isinstance(window_days, (int, np.integer)) or window_days < 0:
+        raise ValueError("Окно наблюдения задаётся целым неотрицательным числом дней.")
+    last = cutoff - np.timedelta64(window_days, "D")
+    mask = a <= last
     out = {"mask": mask, "share_mature": float(mask.mean()), "n_mature": int(mask.sum()),
-           "last_assignment_date_to_include": str(cutoff - np.timedelta64(int(window_days), "D"))}
+           "last_assignment_date_to_include": str(last)}
     if treat is not None:
-        t = np.asarray(treat).astype(bool).ravel()
-        out.update({"share_mature_a": float(mask[~t].mean()), "share_mature_b": float(mask[t].mean())})
+        t = np.asarray(treat)
+        if t.shape != a.shape or not np.isin(t, [0, 1]).all():
+            raise ValueError("treat: один код 0/1 на дату назначения.")
+        for name, arm in (("a", 0), ("b", 1)):
+            group = mask[t == arm]
+            out[f"n_mature_{name}"] = int(group.sum())
+            out[f"share_mature_{name}"] = float(group.mean()) if group.size else None
     return out
+
+
+def binary_missing_bounds(n_a: int, success_a: int, unknown_a: int,
+                          n_b: int, success_b: int, unknown_b: int) -> dict:
+    """Границы разницы B−A при неизвестных 0/1 исходах и известном назначении.
+
+    Это идентификационные границы для реализованной выборки, без выборочной неопределённости.
+    """
+    def interval(n, success, unknown):
+        if not all(isinstance(x, (int, np.integer)) for x in (n, success, unknown)):
+            raise ValueError("Нужны целые счётчики.")
+        if n <= 0 or min(success, unknown) < 0 or success + unknown > n:
+            raise ValueError("Известные покупки и неизвестные исходы не могут превышать назначения.")
+        return success / n, (success + unknown) / n
+
+    lo_a, hi_a = interval(n_a, success_a, unknown_a)
+    lo_b, hi_b = interval(n_b, success_b, unknown_b)
+    return {"rate_a_bounds": (lo_a, hi_a), "rate_b_bounds": (lo_b, hi_b),
+            "difference_bounds": (lo_b - hi_a, hi_b - lo_a)}
 
 
 def balance_check(covariates: Mapping[str, Sequence[float]], treat: Sequence[int],
