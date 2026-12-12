@@ -295,6 +295,30 @@ def test_segment_effects_null():
     report("Тест неоднородности: ложные срабатывания ≈5%", r < 0.08, f"{r:.3f}")
 
 
+def test_landing_conversion_newcombe_and_sparse():
+    from statsmodels.stats.proportion import confint_proportions_2indep
+    normal = st.two_prop_test(300, 10000, 360, 10000)
+    reference = confint_proportions_2indep(360, 10000, 300, 10000, method="newcomb")
+    sparse = st.two_prop_test(0, 100, 0, 100)
+    report("Лендинг: интервал Ньюкомба и редкие события",
+           np.allclose(normal["ci"], reference) and sparse["p_value_method"] == "fisher_exact"
+           and sparse["p_value"] == 1 and sparse["ci"][0] < 0 < sparse["ci"][1], str(sparse))
+
+
+def test_landing_cpa_undefined():
+    result = st.cpa_test(6000, 0, 6600, 360)
+    report("CPA без покупок: оценка только для группы с покупками",
+           np.isnan(result["cpa_a"]) and np.isclose(result["cpa_b"], 6600 / 360)
+           and np.isnan(result["p_value"]), str(result))
+
+
+def test_ratio_sparse_bootstrap():
+    result = st.bootstrap_ratio_test([1, 1], [1, 0], [1, 1], [1, 0], n_boot=100, seed=42)
+    report("Бутстреп: нулевые знаменатели блокируют интервал",
+           result["undefined_draws"] > 0 and result["ratio_a"] == 2
+           and np.isnan(result["ci"][0]) and np.isnan(result["p_value"]), str(result))
+
+
 if __name__ == "__main__":
     fns = [v for k, v in list(globals().items()) if k.startswith("test_")]
     failed = 0
