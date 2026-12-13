@@ -630,6 +630,168 @@ def test_documented_purchase_workflow_blocks_incomplete_sources():
     report("Сквозной пример: четыре состояния полноты", statuses == expected, str(statuses))
 
 
+# ---------------- дополнения после сверки с ШАД A/B Week ----------------
+
+def _ratio_users(rng, n, effect=0.0, events=2):
+    """Пользователи с несколькими заказами: num — выручка, den — число заказов (как в курсе ШАД)."""
+    mu = rng.uniform(300, 1000, n)
+    k = rng.poisson(events - 1, n) + 1
+    num = np.array([rng.exponential(m, c).sum() for m, c in zip(mu, k)]) * (1 + effect)
+    return num, k.astype(float)
+
+
+def test_false_positive_risk_known():
+    r = st.false_positive_risk(0.05, 0.8, 0.1)
+    report("Риск ложного открытия: задача ШАД (α 5%, мощность 80%, 10% идей)",
+           abs(r["prob_effect_real"] - 0.64) < 1e-12, f"{r['prob_effect_real']:.3f}")
+
+
+def test_hash_split_properties():
+    ids = [f"u{i}" for i in range(40000)]
+    a = st.hash_split(ids, "exp1", 0.1)
+    b = st.hash_split(ids, "exp1", 0.1)
+    c = st.hash_split(ids, "exp2", 0.5)
+    wider = st.hash_split(ids, "exp1", 0.3)
+    same = (a["group"] == b["group"]).all()
+    nested = (wider["group"][a["group"] == 1] == 1).all()
+    share_ok = abs(a["share_b_observed"] - 0.1) < 0.006
+    # независимость солей: доля B второго теста одинакова внутри A и B первого
+    indep = abs(c["group"][a["group"] == 1].mean() - c["group"][a["group"] == 0].mean()) < 0.03
+    ok = same and nested and share_ok and indep and not a["srm"]["srm"]
+    report("Хеш-сплит: стабилен, вложен при раскатке, соли независимы", ok,
+           f"доля {a['share_b_observed']:.4f}, вложенность {nested}, независимость {indep}")
+
+
+def test_aa_simulation_catches_event_level_mistake():
+    """A/A на данных с повторными заказами: t-тест по заказам (а не по пользователям)
+    ложно срабатывает чаще 5%, дельта-метод — нет."""
+    rng = np.random.default_rng(11)
+    mu = rng.uniform(200, 2000, 3000)
+    k = rng.poisson(4, 3000) + 1
+    users = np.column_stack([[rng.exponential(m, c).sum() for m, c in zip(mu, k)], k])
+    # «плохой» критерий: восстановить заказы и сравнить их как независимые
+    def order_level(da, db):
+        oa = np.repeat(da[:, 0] / da[:, 1], da[:, 1].astype(int))
+        ob = np.repeat(db[:, 0] / db[:, 1], db[:, 1].astype(int))
+        return stats.ttest_ind(ob, oa, equal_var=False).pvalue
+    good = st.aa_simulation(users, lambda da, db: st.ratio_delta_test(da[:, 0], da[:, 1], db[:, 0], db[:, 1]),
+                            n_sims=500, seed=1)
+    bad = st.aa_simulation(users, order_level, n_sims=500, seed=1)
+    ok = good["valid"] and not bad["valid"]
+    report("Синтетический A/A ловит анализ по заказам вместо пользователей", ok,
+           f"дельта-метод {good['false_positive_rate']:.3f}, по заказам {bad['false_positive_rate']:.3f}")
+
+
+def test_aa_simulation_power_matches_formula():
+    rng = np.random.default_rng(12)
+    x = rng.lognormal(4, 1, 8000)
+    sd = x.std(ddof=1)
+    mde = st.mde_means(sd, 4000)
+    r = st.aa_simulation(x, lambda a, b: st.welch_test(a, b)["p_value"], n_sims=600,
+                         effect=mde / x.mean(), seed=2)
+    ok = r["power_ci"][0] <= 0.8 <= r["power_ci"][1] or abs(r["power"] - 0.8) < 0.05
+    report("Синтетический A/B: мощность на MDE ≈ 80%", ok, f"{r['power']:.3f} {r['power_ci']}")
+
+
+def test_mde_means_unequal_split_matches_course():
+    # формула курса: e = z·σ·sqrt((1+k)/m), k = m/n, m — контроль
+    z = stats.norm.ppf(0.975) + stats.norm.ppf(0.8)
+    m, k = 66667, 2.0
+    course = z * 500 * math.sqrt((1 + k) / m)
+    ours = st.mde_means(500, m, ratio=1 / k)
+    report("MDE при неравном сплите = формула курса ШАД", abs(ours - course) < 1e-9, f"{ours:.4f} vs {course:.4f}")
+
+
+def test_mann_whitney_prob_bruteforce():
+    rng = np.random.default_rng(13)
+    a, b = rng.exponential(1, 300), rng.exponential(1.2, 250)
+    r = st.mann_whitney_test(a, b)
+    brute = ((b[:, None] > a[None, :]).mean() + 0.5 * (b[:, None] == a[None, :]).mean())
+    ref = stats.mannwhitneyu(b, a).pvalue
+    ok = abs(r["prob_b_greater"] - brute) < 1e-12 and abs(r["p_value"] - ref) < 1e-12
+    report("Манн–Уитни: P(B>A) и p = прямой расчёт и scipy", ok, f"{r['prob_b_greater']:.4f}")
+
+
+def test_linearization_agrees_with_delta():
+    rng = np.random.default_rng(14)
+    na_, da = _ratio_users(rng, 6000)
+    nb_, db = _ratio_users(rng, 6000, effect=0.04)
+    num, den = np.concatenate([na_, nb_]), np.concatenate([da, db])
+    t = np.r_[np.zeros(6000), np.ones(6000)].astype(int)
+    lin = st.linearize(num, den, t)
+    w = st.welch_test(lin["values"][t == 0], lin["values"][t == 1])
+    d = st.ratio_delta_test(na_, da, nb_, db)
+    scaled = w["diff"] / lin["mean_den_b"]
+    ok = abs(w["p_value"] - d["p_value"]) < 0.02 and abs(scaled - d["diff"]) < 1e-6 * abs(d["diff"]) + 1e-9
+    report("Линеаризация: тот же вывод, что дельта-метод", ok,
+           f"p {w['p_value']:.4f} vs {d['p_value']:.4f}; эффект {scaled:.3f} vs {d['diff']:.3f}")
+
+
+def test_bucket_and_poisson_bootstrap_valid():
+    rng = np.random.default_rng(99)
+    p_b = []
+    for _ in range(800):
+        na_, da = _ratio_users(rng, 3000)
+        nb_, db = _ratio_users(rng, 3000)
+        p_b.append(st.bucket_test(na_, nb_, da, db, n_buckets=100)["p_value"])
+    u = st.pvalue_uniformity(p_b)
+    na_, da = _ratio_users(rng, 5000)
+    nb_, db = _ratio_users(rng, 5000, effect=0.03)
+    pb = st.poisson_bootstrap_test(na_, nb_, da, db, n_boot=2000)
+    d = st.ratio_delta_test(na_, da, nb_, db)
+    close = abs(pb["se"] / d["se"] - 1) < 0.08
+    report("Бакеты: A/A честный; пуассоновский бутстреп ≈ дельта-метод", u["valid"] and close,
+           f"FPR бакетов {u['false_positive_rate']:.3f}; se бутстрепа/дельты {pb['se'] / d['se']:.3f}")
+
+
+def test_quantile_test_needs_clusters():
+    """Медиана суммы заказа, у пользователя несколько заказов с общим уровнем:
+    без учёта пользователей интервал узкий (FPR > 5%), с clusters — честный."""
+    rng = np.random.default_rng(16)
+
+    def orders(n):
+        lvl = rng.lognormal(6, 0.8, n)
+        k = rng.poisson(3, n) + 1
+        uid = np.repeat(np.arange(n), k)
+        return rng.exponential(np.repeat(lvl, k)), uid
+    p_iid, p_cl = [], []
+    for _ in range(300):
+        xa, ua = orders(1500)
+        xb, ub = orders(1500)
+        p_iid.append(st.quantile_test(xa, xb, 0.5)["p_value"])
+        p_cl.append(st.quantile_test(xa, xb, 0.5, ua, ub)["p_value"])
+    iid, cl = st.pvalue_uniformity(p_iid), st.pvalue_uniformity(p_cl)
+    ok = cl["valid"] and not iid["valid"]
+    report("Квантили событий: нужен учёт пользователей", ok,
+           f"FPR без clusters {iid['false_positive_rate']:.3f}, с clusters {cl['false_positive_rate']:.3f}")
+
+
+def test_mde_from_data_power():
+    rng = np.random.default_rng(17)
+    base = rng.lognormal(3, 0.5, 4000)
+    r = st.mde_from_data(base[:2000], base[2000:])
+    hits = 0
+    for _ in range(500):
+        a = rng.lognormal(3, 0.5, 2000)
+        b = rng.lognormal(3, 0.5, 2000) + r["mde_abs"]
+        hits += st.welch_test(a, b)["p_value"] < 0.05
+    report("MDE задним числом: мощность на нём ≈ 80%", abs(hits / 500 - 0.8) < 0.06, f"{hits / 500:.3f}")
+
+
+def test_simplified_obf_formula_inflates_alpha():
+    """Упрощённая формула OBF из учебных ноутбуков против точных границ gsd_boundaries."""
+    rng = np.random.default_rng(18)
+    K = 5
+    naive = np.array([stats.norm.ppf(1 - 0.05 / (2 * math.sqrt(K / k))) for k in range(1, K + 1)])
+    exact = np.array(st.gsd_boundaries(K)["z_bounds"])
+    z = np.cumsum(rng.normal(size=(200_000, K)), axis=1) / np.sqrt(np.arange(1, K + 1))
+    f_naive = (np.abs(z) > naive).any(axis=1).mean()
+    f_exact = (np.abs(z) > exact).any(axis=1).mean()
+    ok = f_naive > 0.09 and abs(f_exact - 0.05) < 0.003
+    report("OBF: упрощённая формула ≈ 10% ложных, точные границы 5%", ok,
+           f"упрощённая {f_naive:.3f}, gsd_boundaries {f_exact:.3f}")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in list(globals().items()) if k.startswith("test_")]
     failed = 0
