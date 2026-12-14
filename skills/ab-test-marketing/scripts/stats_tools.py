@@ -32,8 +32,8 @@ __all__ = [
     # метрики-отношения
     "ratio_delta_test", "bootstrap_ratio_test", "cpa_test", "post_click_cpa",
     # выборка и MDE
-    "sample_size_two_props", "mde_two_props", "sample_size_means", "mde_means",
-    "sample_size_ratio", "design_effect", "duration_weeks",
+    "sample_size_two_props", "mde_two_props", "sample_size_means", "mde_means", "mde_from_data",
+    "sample_size_ratio", "design_effect", "duration_weeks", "false_positive_risk",
     # не хуже
     "sample_size_noninferiority_props", "sample_size_noninferiority_means",
     "noninferiority_test", "noninferiority_two_props",
@@ -50,6 +50,9 @@ __all__ = [
     "bonferroni", "holm", "benjamini_hochberg", "adjust_pvalues", "segment_effects",
     # последовательные тесты
     "msprt_test", "msprt_sequence", "gsd_boundaries", "gsd_sample_inflation",
+    # сплит, проверка критерия, непараметрика, бакеты
+    "hash_split", "pvalue_uniformity", "aa_simulation", "mann_whitney_test",
+    "linearize", "bucket_test", "poisson_bootstrap_test", "quantile_test",
 ]
 
 
@@ -521,12 +524,33 @@ def sample_size_means(sd: float, mde_abs: float, alpha: float = 0.05, power: flo
 
 
 def mde_means(sd: float, n_per_group: int, alpha: float = 0.05, power: float = 0.8,
-              two_sided: bool = True, variance_reduction: float = 0.0) -> float:
-    """MDE в единицах метрики для непрерывной метрики."""
-    if not (sd > 0 and n_per_group >= 2 and 0 <= variance_reduction < 1):
-        raise ValueError("Нужны sd > 0, n_per_group ≥ 2 и 0 ≤ variance_reduction < 1.")
+              two_sided: bool = True, variance_reduction: float = 0.0, ratio: float = 1.0) -> float:
+    """MDE в единицах метрики для непрерывной метрики.
+
+    n_per_group — размер группы A; при неравном сплите ratio = n_b / n_a (как в sample_size_means).
+    """
+    if not (sd > 0 and n_per_group >= 2 and 0 <= variance_reduction < 1
+            and math.isfinite(ratio) and ratio > 0):
+        raise ValueError("Нужны sd > 0, n_per_group ≥ 2, 0 ≤ variance_reduction < 1 и ratio > 0.")
     z = _z_alpha(alpha, two_sided) + stats.norm.ppf(power)
-    return z * sd * math.sqrt(2 * (1 - variance_reduction) / n_per_group)
+    return z * sd * math.sqrt((1 + 1 / ratio) * (1 - variance_reduction) / n_per_group)
+
+
+def mde_from_data(a: Sequence[float], b: Sequence[float], alpha: float = 0.05, power: float = 0.8,
+                  two_sided: bool = True) -> dict:
+    """MDE задним числом по фактическим данным теста: какой эффект тест мог поймать
+    с заданной мощностью при наблюдённых дисперсиях и размерах групп.
+
+    Нужен для честного вывода «эффекта не нашли»: если MDE 12%, а ждали 3%, тест
+    ничего не говорит про эффект 3%. Это не «наблюдённая мощность» (её не считают).
+    """
+    a, b = _values(a, "группа A"), _values(b, "группа B")
+    se = math.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b))
+    z = _z_alpha(alpha, two_sided) + stats.norm.ppf(power)
+    mde = z * se
+    ma = float(a.mean())
+    return {"mde_abs": float(mde), "mde_rel": float(mde / ma) if ma > 0 else float("nan"),
+            "se": float(se), "n_a": len(a), "n_b": len(b)}
 
 
 def sample_size_ratio(num: Sequence[float], den: Sequence[float], mde_rel: float,
@@ -1470,3 +1494,303 @@ def gsd_sample_inflation(looks: int | Sequence[float] = 3, alpha: float = 0.05,
     theta = optimize.brentq(pw, 0.5, 10)
     fixed = stats.norm.ppf(1 - alpha / 2) + stats.norm.ppf(power)
     return float((theta / fixed) ** 2)
+
+
+# ======================================================================
+# 10. Сплит, проверка критерия на симуляциях, непараметрика, бакеты
+#     (дополнения после сверки с курсом ШАД A/B Week, github.com/dakhakimova/YSDA_ABweek)
+# ======================================================================
+
+def false_positive_risk(alpha: float = 0.05, power: float = 0.8, prior: float = 0.1) -> dict:
+    """Какая доля «значимых» результатов окажется ложной при данной доле работающих идей.
+
+    prior — доля гипотез, которые на самом деле работают (в зрелом продукте часто 10–30%).
+    При alpha 5%, мощности 80% и prior 10% каждый третий «прокрас» — ложный.
+    Считается для двустороннего теста без подглядываний; с подглядываниями доля выше.
+    """
+    if not (0 < alpha < 1 and 0 < power < 1 and 0 < prior < 1):
+        raise ValueError("alpha, power и prior должны быть в (0, 1).")
+    true_pos = power * prior
+    false_pos = alpha * (1 - prior)
+    ppv = true_pos / (true_pos + false_pos)
+    return {"prob_effect_real": float(ppv), "false_positive_risk": float(1 - ppv),
+            "share_significant": float(true_pos + false_pos)}
+
+
+def hash_split(ids: Sequence, salt: str, share_b: float = 0.5, n_buckets: int = 100) -> dict:
+    """Детерминированный сплит по хешу sha1(salt:id): пользователь всегда попадает в одну группу,
+    на любом устройстве и сервере, без хранения таблицы назначений.
+
+    - salt — новая для каждого эксперимента (например, «banner_quiz_2026_12»). С одной солью
+      группы разных тестов совпадают, и эффект прошлого теста переносится в новый.
+    - id — тот, что стабилен на всём пути до метрики (user_id, а не cookie, если заявка
+      привязывается к пользователю).
+    - bucket (0..n_buckets−1) нужен для постепенной раскатки: B = бакеты < share_b·n_buckets,
+      при увеличении доли пользователи из B остаются в B.
+    Возвращает group (0 — A, 1 — B), bucket и проверку SRM на полученном сплите.
+    """
+    import hashlib
+    if not salt:
+        raise ValueError("Нужна непустая соль эксперимента.")
+    if not (0 < share_b < 1) or n_buckets < 2:
+        raise ValueError("Нужно 0 < share_b < 1 и n_buckets ≥ 2.")
+    ids = list(ids)
+    if not ids:
+        raise ValueError("Пустой список id.")
+    u = np.array([int(hashlib.sha1(f"{salt}:{i}".encode("utf-8")).hexdigest()[:15], 16) / 16**15
+                  for i in ids])
+    group = (u < share_b).astype(int)
+    bucket = np.floor(u * n_buckets).astype(int)
+    out = {"group": group, "bucket": bucket, "share_b_observed": float(group.mean())}
+    if 0 < group.sum() < len(group):
+        out["srm"] = srm_check([int(len(group) - group.sum()), int(group.sum())], [1 - share_b, share_b])
+    if abs(share_b * n_buckets - round(share_b * n_buckets)) > 1e-9:
+        out["note"] = "share_b·n_buckets не целое: граница групп проходит внутри бакета."
+    return out
+
+
+def pvalue_uniformity(p_values: Sequence[float], alpha: float = 0.05) -> dict:
+    """Проверка, что критерий честный: на A/A p-value должны быть равномерны на [0, 1],
+    а доля p < alpha — около alpha.
+
+    Возвращает долю ложных срабатываний с интервалом Уилсона и тест Колмогорова–Смирнова
+    на равномерность. Дискретные критерии (Фишер, малые доли) дают неравномерные p
+    «по построению»: для них смотрите только на долю срабатываний (она должна быть ≤ alpha).
+    """
+    p = _values(p_values, "p_values", 20)
+    if ((p < 0) | (p > 1)).any():
+        raise ValueError("p-value должны лежать в [0, 1].")
+    k, n = int((p < alpha).sum()), len(p)
+    lo, hi = wilson_ci(k, n)
+    ks = stats.kstest(p, "uniform")
+    fpr = k / n
+    if lo > alpha:
+        verdict = "Критерий ошибается чаще заявленного alpha: на таких данных им пользоваться нельзя."
+    elif hi < alpha:
+        verdict = "Критерий консервативен: ошибается реже alpha, но теряет мощность."
+    else:
+        verdict = "Доля ложных срабатываний согласуется с alpha."
+    return {"false_positive_rate": fpr, "fpr_ci": (lo, hi), "n_sims": n,
+            "ks_statistic": float(ks.statistic), "ks_p_value": float(ks.pvalue),
+            "valid": bool(lo <= alpha), "verdict": verdict}
+
+
+def aa_simulation(data, test: Callable, n_sims: int = 1000, share_b: float = 0.5,
+                  alpha: float = 0.05, effect: float = 0.0,
+                  inject: Callable | None = None, seed: int = 0) -> dict:
+    """Синтетические A/A- и A/B-тесты на исторических данных: проверка критерия до запуска.
+
+    data — массив (n,) или (n, k): одна строка = одна единица рандомизации за период,
+        похожий на тест (например, столбцы num и den для метрики-отношения).
+    test — функция test(data_a, data_b) → p-value (или dict с ключом p_value).
+    effect — относительный эффект, который умножает первый столбец группы B (выручка, сумма).
+        Для 0/1-метрик умножение не годится: передайте inject(data_b, rng) → data_b.
+    effect = 0 и inject = None → A/A: ответ — честен ли критерий (pvalue_uniformity).
+    Иначе → A/B: ответ — мощность критерия на ваших данных при таком эффекте.
+
+    Так проверяют, что выбранный критерий не врёт на тяжёлых хвостах, повторных событиях
+    и выбросах именно ваших данных, а также сравнивают мощность двух критериев.
+    """
+    d = np.asarray(data, dtype=float)
+    if d.ndim not in (1, 2) or len(d) < 20:
+        raise ValueError("data: массив (n,) или (n, k), n ≥ 20.")
+    if not np.isfinite(d).all():
+        raise ValueError("data: есть пропуски или бесконечности — решите их до симуляции.")
+    if not 0 < share_b < 1 or n_sims < 20:
+        raise ValueError("Нужно 0 < share_b < 1 и n_sims ≥ 20.")
+    if effect and inject is None:
+        first = d if d.ndim == 1 else d[:, 0]
+        if set(np.unique(first).tolist()) <= {0.0, 1.0}:
+            raise ValueError("Первый столбец 0/1: умножение на (1 + effect) бессмысленно, передайте inject.")
+    rng = np.random.default_rng(seed)
+    n = len(d)
+    n_b = int(round(n * share_b))
+    pvals = np.empty(n_sims)
+    for i in range(n_sims):
+        perm = rng.permutation(n)
+        da, db = d[perm[n_b:]].copy(), d[perm[:n_b]].copy()
+        if inject is not None:
+            db = inject(db, rng)
+        elif effect:
+            if db.ndim == 1:
+                db = db * (1 + effect)
+            else:
+                db[:, 0] = db[:, 0] * (1 + effect)
+        r = test(da, db)
+        pvals[i] = r["p_value"] if isinstance(r, Mapping) else float(r)
+    if not np.isfinite(pvals).all():
+        raise ValueError(f"Критерий вернул NaN в {int((~np.isfinite(pvals)).sum())} симуляциях.")
+    if effect == 0 and inject is None:
+        out = pvalue_uniformity(pvals, alpha)
+        out["mode"] = "A/A"
+    else:
+        k = int((pvals < alpha).sum())
+        out = {"mode": "A/B", "power": k / n_sims, "power_ci": wilson_ci(k, n_sims), "n_sims": n_sims}
+    out["p_values"] = pvals
+    return out
+
+
+def mann_whitney_test(a: Sequence[float], b: Sequence[float]) -> dict:
+    """Манн–Уитни и Колмогоров–Смирнов: «сдвинулось ли распределение», а не «изменилось ли среднее».
+
+    prob_b_greater = P(B > A) + ½·P(B = A): 0.5 — нет сдвига. Манн–Уитни может быть значим
+    при неизменной выручке на пользователя и незначим при её росте (рост дают редкие крупные
+    сделки). Поэтому решения о деньгах принимайте по welch_test / bootstrap_test, а этот тест —
+    как дополнительный взгляд на форму распределения (время до заявки, глубина просмотра).
+    При большой доле нулей (выручка на посетителя) тест в основном сравнивает конверсию.
+    """
+    a, b = _values(a, "группа A"), _values(b, "группа B")
+    mw = stats.mannwhitneyu(b, a, alternative="two-sided")
+    ks = stats.ks_2samp(b, a)
+    return {"prob_b_greater": float(mw.statistic / (len(a) * len(b))), "p_value": float(mw.pvalue),
+            "ks_statistic": float(ks.statistic), "ks_p_value": float(ks.pvalue),
+            "median_a": float(np.median(a)), "median_b": float(np.median(b)),
+            "share_zeros_a": float((a == 0).mean()), "share_zeros_b": float((b == 0).mean()),
+            "note": "Тест о сдвиге распределения, не о среднем."}
+
+
+def linearize(num: Sequence[float], den: Sequence[float], treat: Sequence[int]) -> dict:
+    """Линеаризация метрики-отношения (Budylin et al., 2018): L = num − R_A·den,
+    R_A = Σnum/Σden в контроле. После неё отношение — обычная метрика на пользователя:
+    её можно подать в cuped_test, lin_test, post_stratification_test, segment_effects.
+
+    Знак эффекта по L совпадает со знаком R_B − R_A, а mean(L_B) − mean(L_A) = mean(den_B)·(R_B − R_A).
+    Для ковариаты CUPED линеаризуйте метрику до теста тем же R_A (передайте ratio_ref).
+    Сам эффект в единицах отношения и его интервал берите из ratio_delta_test.
+    """
+    num, den = _arr(num), _arr(den)
+    t = _treat(treat, len(num))
+    _ratio_inputs(num[~t], den[~t])
+    _ratio_inputs(num[t], den[t])
+    r_a = float(num[~t].sum() / den[~t].sum())
+    return {"values": num - r_a * den, "ratio_ref": r_a, "mean_den_b": float(den[t].mean())}
+
+
+def bucket_test(num_a: Sequence[float], num_b: Sequence[float],
+                den_a: Sequence[float] | None = None, den_b: Sequence[float] | None = None,
+                n_buckets: int = 100, conf: float = 0.95, seed: int = 0) -> dict:
+    """Бакетный тест: единицы случайно делятся на n_buckets бакетов в каждой группе, в бакете
+    считается метрика (Σnum/Σden или среднее), затем t-тест Уэлча по бакетам.
+
+    Нужен, когда данные приходят уже агрегированными по бакетам (платформа экспериментов,
+    BigQuery-таблица по hash_split bucket) или пользовательских строк слишком много.
+    Цена — немного меньшая мощность, чем у дельта-метода на пользователях; смещение мало,
+    когда в бакете сотни единиц. Нужно хотя бы 20 единиц на бакет в среднем.
+    """
+    na_, nb_ = _arr(num_a), _arr(num_b)
+    da = np.ones_like(na_) if den_a is None else _arr(den_a)
+    db = np.ones_like(nb_) if den_b is None else _arr(den_b)
+    _ratio_inputs(na_, da)
+    _ratio_inputs(nb_, db)
+    if n_buckets < 10:
+        raise ValueError("Нужно хотя бы 10 бакетов.")
+    if min(len(na_), len(nb_)) < 20 * n_buckets:
+        raise ValueError(f"Меньше 20 единиц на бакет: уменьшите n_buckets (до {min(len(na_), len(nb_)) // 20}) "
+                         "или используйте ratio_delta_test.")
+    rng = np.random.default_rng(seed)
+
+    def buckets(num, den):
+        b = rng.permutation(len(num)) % n_buckets
+        s_num = np.bincount(b, weights=num, minlength=n_buckets)
+        s_den = np.bincount(b, weights=den, minlength=n_buckets)
+        if (s_den <= 0).any():
+            raise ValueError("В бакете нулевой знаменатель: уменьшите n_buckets.")
+        return s_num / s_den
+    ba, bb = buckets(na_, da), buckets(nb_, db)
+    r = welch_test(ba, bb, conf)
+    r.update({"n_buckets": n_buckets, "ratio_a": float(na_.sum() / da.sum()),
+              "ratio_b": float(nb_.sum() / db.sum()), "method": "buckets"})
+    return r
+
+
+def poisson_bootstrap_test(num_a: Sequence[float], num_b: Sequence[float],
+                           den_a: Sequence[float] | None = None, den_b: Sequence[float] | None = None,
+                           n_boot: int = 2000, conf: float = 0.95, seed: int = 0) -> dict:
+    """Пуассоновский бутстреп: каждая единица входит в реплику с весом Poisson(1).
+
+    Результат как у bootstrap_ratio_test, но веса единиц независимы. Поэтому его легко
+    считать по частям и прямо в SQL (BigQuery): вес = Poisson(1) от хеша (user_id, номер реплики),
+    затем SUM(w·num)/SUM(w·den) по группе и реплике. Без den — среднее на единицу.
+    """
+    na_, nb_ = _arr(num_a), _arr(num_b)
+    da = np.ones_like(na_) if den_a is None else _arr(den_a)
+    db = np.ones_like(nb_) if den_b is None else _arr(den_b)
+    _ratio_inputs(na_, da)
+    _ratio_inputs(nb_, db)
+    if n_boot < 100:
+        raise ValueError("Нужно хотя бы 100 реплик.")
+    rng = np.random.default_rng(seed)
+    r_a, r_b = na_.sum() / da.sum(), nb_.sum() / db.sum()
+    draws = {}
+    for key, num, den in (("a", na_, da), ("b", nb_, db)):
+        out = np.empty(n_boot)
+        batch = max(1, min(n_boot, 2_000_000 // len(num)))
+        for s in range(0, n_boot, batch):
+            e = min(s + batch, n_boot)
+            w = rng.poisson(1.0, (e - s, len(num)))
+            sd = w @ den
+            out[s:e] = np.where(sd > 0, (w @ num) / np.where(sd > 0, sd, 1), np.nan)
+        draws[key] = out
+    ok = np.isfinite(draws["a"]) & np.isfinite(draws["b"])
+    d = (draws["b"] - draws["a"])[ok]
+    est = float(r_b - r_a)
+    q = [(1 - conf) / 2, 1 - (1 - conf) / 2]
+    p = float((1 + (np.abs(d - est) >= abs(est)).sum()) / (len(d) + 1)) if np.ptp(d) > 0 else 1.0
+    out = {"ratio_a": float(r_a), "ratio_b": float(r_b), "diff": est,
+           "ci": tuple(float(v) for v in np.quantile(d, q)), "se": float(d.std(ddof=1)),
+           "p_value": p, "undefined_draws": int((~ok).sum()),
+           "relative_lift": float(r_b / r_a - 1) if r_a > 0 else float("nan")}
+    if r_a > 0 and np.all(draws["a"][ok] > 0):
+        out["relative_ci"] = tuple(float(v) for v in np.quantile(draws["b"][ok] / draws["a"][ok] - 1, q))
+    return out
+
+
+def _quantile_se(x: np.ndarray, q: float, clusters, z: float) -> tuple[float, float, tuple[float, float]]:
+    n = len(x)
+    xs = np.sort(x)
+    est = float(np.quantile(x, q))
+    if clusters is None:
+        sd_p = math.sqrt(q * (1 - q) / n)
+    else:
+        c = np.asarray(clusters).ravel()
+        if len(c) != n:
+            raise ValueError("clusters: длина не совпадает со значениями.")
+        _, idx = np.unique(c, return_inverse=True)
+        ind = np.bincount(idx, weights=(x <= est).astype(float))
+        cnt = np.bincount(idx).astype(float)
+        if len(cnt) < 30:
+            raise ValueError("Меньше 30 кластеров (пользователей): интервал квантиля ненадёжен.")
+        _, var_p = _ratio_var(ind, cnt)
+        sd_p = math.sqrt(var_p)
+    lo = xs[max(0, int(math.floor(n * (q - z * sd_p))))]
+    hi = xs[min(n - 1, int(math.ceil(n * (q + z * sd_p))))]
+    return est, (hi - lo) / (2 * z), (float(lo), float(hi))
+
+
+def quantile_test(a: Sequence[float], b: Sequence[float], q: float = 0.5,
+                  clusters_a: Sequence | None = None, clusters_b: Sequence | None = None,
+                  conf: float = 0.95) -> dict:
+    """Разница квантилей B − A (медиана времени до заявки, p90 суммы сделки, p95 загрузки).
+
+    Интервал квантиля — по порядковым статистикам, стандартная ошибка доли F(Q) —
+    биномиальная, а если строки — события пользователей (clusters = user_id), то по
+    дельта-методу на пользователях (Deng, Knoblich, Lu, 2018). Без clusters при повторных
+    событиях интервал будет слишком узким. Нужно ≥ 20 наблюдений по каждую сторону квантиля;
+    для маленьких выборок используйте bootstrap_test со своей статистикой.
+    """
+    a, b = _values(a, "группа A"), _values(b, "группа B")
+    if not 0 < q < 1:
+        raise ValueError("q в (0, 1).")
+    if min(len(a), len(b)) * min(q, 1 - q) < 20:
+        raise ValueError("Меньше 20 наблюдений за квантилем: используйте bootstrap_test.")
+    z = _z(conf)
+    qa, se_a, ci_a = _quantile_se(a, q, clusters_a, z)
+    qb, se_b, ci_b = _quantile_se(b, q, clusters_b, z)
+    diff = qb - qa
+    se = math.sqrt(se_a**2 + se_b**2)
+    p = float(2 * stats.norm.sf(abs(diff / se))) if se > 0 else float("nan")
+    out = {"q": q, "quantile_a": qa, "quantile_b": qb, "ci_a": ci_a, "ci_b": ci_b,
+           "diff": float(diff), "ci": (diff - z * se, diff + z * se), "se": float(se), "p_value": p}
+    if qa > 0:
+        out["relative_lift"] = float(qb / qa - 1)
+    return out
