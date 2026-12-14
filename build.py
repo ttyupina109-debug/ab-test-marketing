@@ -20,6 +20,7 @@ def pack(target: Path, include_agents: bool) -> None:
             if not include_agents and rel.parts[1] == "agents":
                 continue
             z.write(f, rel.as_posix())
+        z.write(ROOT / "NOTICE.md", f"{SKILL.name}/NOTICE.md")
 
 
 if __name__ == "__main__":

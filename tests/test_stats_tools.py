@@ -49,7 +49,7 @@ def test_sample_size_means_vs_statsmodels():
 
 def test_sample_size_props_known():
     n = st.sample_size_two_props(0.45, 0.50)
-    report("Выборка для долей (пример ab-test-guide 45→50%)", 1560 <= n <= 1570, f"{n}")
+    report("Выборка для долей (пример 45→50%)", 1560 <= n <= 1570, f"{n}")
 
 
 def test_adjust_pvalues_vs_statsmodels():

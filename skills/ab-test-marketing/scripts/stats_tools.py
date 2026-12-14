@@ -9,9 +9,9 @@
 Соглашения:
 - A — контроль, B — вариант. Эффект = B − A.
 - Все функции возвращают dict с понятными ключами; интервалы — кортежи (low, high).
-- Функции из ab-test-guide (wilson_ci, two_prop_test, bayes_two_props, sample_size_two_props,
+- Базовые функции (wilson_ci, two_prop_test, bayes_two_props, sample_size_two_props,
   mde_two_props, design_effect, duration_weeks, break_even_lift, srm_check, cuped,
-  cluster_level_test, holm, benjamini_hochberg) сохранены с той же сигнатурой.
+  cluster_level_test, holm, benjamini_hochberg) сохраняют существующие сигнатуры.
 
 Проверка формул: tests/test_stats_tools.py в репозитории (сверка со scipy/statsmodels и симуляции).
 """
